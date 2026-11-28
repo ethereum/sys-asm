@@ -308,7 +308,7 @@ accum_loop:
     add                      ; [offset=offset+16, pk2_am, ..]
 
     ;; Extract am from pk2_am.
-    swap1                    ; [pk2_am, offset, slotbase, ..]
+    swap1                    ; [pk2_am, offset, ..]
     push 8 * 8               ; [shft, pk2_am, offset, ..]
     shr                      ; [am, offset, ..]
 
@@ -369,9 +369,9 @@ update_excess:
     iszero                   ; [inhibitor != excess, excess, count]
     jumpi @skip_reset        ; [excess, count]
 
-    ;; Drop the count from stack and use 0.
+    ;; Drop the excess from stack and use 0.
     pop                      ; [count]
-    push 0                   ; [reset_excess]
+    push 0                   ; [reset_excess, count]
 
 skip_reset:
     push SLOT_COUNT          ; [count_slot, excess, count]
