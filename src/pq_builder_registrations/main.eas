@@ -13,10 +13,9 @@
 ;;; checks that source_address controls the builder.
 ;;;
 ;;; pq_data is a leanXMSS public key, and the proof is a signature by that key
-;;; which binds it to the builder public key. This contract does not verify
-;;; the signature itself. It calls the contract at VERIFIER, which is written
-;;; in Solidity, and reverts unless that call returns 1. The proof is neither
-;;; stored nor logged.
+;;; which binds it to the builder public key. This contract verifies the
+;;; signature with the code of common/leanxmss.eas and reverts unless it is
+;;; valid. The proof is neither stored nor logged.
 ;;;
 ;;; The queue and storage layout of each item are identical to the EIP-7251
 ;;; consolidation request contract. The fee and the system call are those of
@@ -61,12 +60,7 @@
 #define PROOF_SIZE = 2404  ; the size of a leanXMSS signature
 #define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; the size of (pubkey ++ pq_data ++ proof)
 
-;;; The verifier takes the builder public key and the leanXMSS public key,
-;;; followed by the proof. That is the whole request.
-;;;
-;;; The address is a placeholder. The verifier's address is not chosen yet, and
-;;; it has to be set here before this contract is deployed.
-#define VERIFIER = .address(0x848300000000000000000000000000000000ffff)
+#define XMSS_PUBKEY_OFFSET = 48 ; the leanXMSS public key is pq_data
 
 ;;; ----------------------------------------------------------------------------
 ;;; PROGRAM START --------------------------------------------------------------
@@ -165,37 +159,13 @@ handle_input:
     lt                     ; [callvalue < req_fee]
     jumpi @revert          ; []
 
-    ;; Check the proof of possession before anything is written. The verifier's
-    ;; input is the whole request, since the proof signs all of pq_data.
-    push REQUEST_SIZE      ; [size]
-    push 0                 ; [ost, size]
-    push 0                 ; [dest, ost, size]
-    calldatacopy           ; []
-
-    push 32                ; [ret_size]
-    push 0                 ; [ret_ost, ret_size]
-    push REQUEST_SIZE      ; [in_size, ret_ost, ret_size]
-    push 0                 ; [in_ost, in_size, ret_ost, ret_size]
-    push VERIFIER          ; [verifier, in_ost, in_size, ret_ost, ret_size]
-    gas                    ; [gas, verifier, in_ost, in_size, ret_ost, ret_size]
-    staticcall             ; [success]
-    iszero                 ; [!success]
-    jumpi @revert          ; []
-
-    ;; The proof is valid only if the verifier returned the 32-byte word 1. The
-    ;; size is checked because a call to an address without code succeeds and
-    ;; returns nothing, which leaves the start of the public key at memory 0.
-    returndatasize         ; [returndatasize]
-    push 32                ; [32, returndatasize]
-    eq                     ; [32 == returndatasize]
-    iszero                 ; [32 != returndatasize]
-    jumpi @revert          ; []
-    push 0                 ; [0]
-    mload                  ; [result]
-    push 1                 ; [1, result]
-    eq                     ; [1 == result]
-    iszero                 ; [1 != result]
-    jumpi @revert          ; []
+    ;; Check the proof of possession before anything is written. It is a
+    ;; leanXMSS signature at leaf 0, by the key in pq_data. The message it
+    ;; signs binds that key to the builder public key and to the chain: it is
+    ;; a hash over the chain id and the input, which is the first 80 bytes of
+    ;; the request.
+    %PopMessage            ; [message]
+    %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE) ; []
 
     ;; The request pays the fee and its proof is valid, so increment the
     ;; request count.
@@ -250,7 +220,8 @@ handle_input:
     sstore                 ; [..]
 
     ;; Assemble the log record: caller ++ input. This overwrites the start
-    ;; of the verifier's input in memory, which is no longer needed.
+    ;; of the memory that the check of the proof used, which is no longer
+    ;; needed.
     caller                 ; [caller, ..]
     push 96                ; [96, caller, ..]
     shl                    ; [caller<<96, ..]
@@ -468,3 +439,5 @@ revert:                    ; [...]
     push 0                 ; [size]
     push 0                 ; [offset, size]
     revert                 ; []
+
+#include "../common/leanxmss.eas"

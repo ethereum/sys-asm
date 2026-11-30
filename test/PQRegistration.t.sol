@@ -4,9 +4,6 @@ pragma solidity ^0.8.13;
 import "./Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 
-// The address the registration contracts call to check a proof of possession.
-address constant verifier = 0x848300000000000000000000000000000000fFfF;
-
 // The two values of the excess slot that aren't an excess. With the inhibitor
 // the queue is disabled. With the pre-fork value, which the constructor
 // stores, no system call was made yet and a request pays the fixed fee.
@@ -25,9 +22,10 @@ string constant vectors_dir = "test/vectors/pq_proof_of_possession/";
 // one for validators and the one for builders. They differ in the size of
 // pq_data and in the fee and queue parameters.
 //
-// The verifier is the Solidity contract from leanxmss-evm-verifier, and the
-// requests carry the proofs of possession generated there. Both are copied
-// into test/vectors/pq_proof_of_possession/ by scripts/pq_verifier.sh.
+// The requests carry proofs of possession generated in leanxmss-evm-verifier,
+// which scripts/pq_verifier.sh copies into test/vectors/pq_proof_of_possession/.
+// The contracts verify them with the code of src/common/leanxmss.eas, which
+// test/LeanXmss.t.sol tests through a wrapper.
 //
 // setUp puts the runtime code at addr with empty storage, which is the state
 // after the first system call: a zero excess and the dynamic fee. The tests of
@@ -39,7 +37,6 @@ abstract contract PQRegistrationTest is Test {
 
   function setUp() public {
     vm.etch(addr, readHex(string.concat("bytecode/", bytecodeDir(), "/main.hex")));
-    vm.etch(verifier, readHex(string.concat(vectors_dir, "main.hex")));
     vm.etch(fakeExpo, readHex("bytecode/fake_expo_test/main.hex"));
 
     // A proof signs the chain id, so the proofs are only valid on the chain
@@ -283,93 +280,47 @@ abstract contract PQRegistrationTest is Test {
     assertEq(ret, false, "expected request to fail");
   }
 
-  // testVerifierInput checks which bytes the contract sends to the verifier:
-  // the pubkey, the leanXMSS key and the proof. The verifier here accepts only
-  // calldata with a given hash.
-  function testVerifierInput() public {
-    bytes memory req = makeRequest(0);
-    bytes memory expected = bytes.concat(slice(req, 0, signed_size), slice(req, inputSize(), proof_size));
-    assertEq(expected.length, signed_size + proof_size);
+  // testProofChecks sends requests that fail at each of the four checks the
+  // contract makes on a proof, in the order it makes them. Each request is a
+  // valid one with one bit of its proof changed:
+  //
+  //  - in byte 0, of the leaf index. The proof is no longer at leaf 0.
+  //  - in byte 4, of the randomizer of the bottom layer. The digest of that
+  //    layer isn't a codeword.
+  //  - in byte 20, of the first chain value of the bottom layer. Its digest is
+  //    the same codeword and its tree has another root. The top layer signs
+  //    that root, so the digest of the top layer isn't a codeword.
+  //  - in byte 2148, of the first sibling of the top layer. Both digests are
+  //    the same codewords, and the top layer reaches a root that isn't the
+  //    key's.
+  //
+  // What each change does to these three proofs was checked with the verifier
+  // of leanxmss-evm-verifier, in its test_ChangedBitReachesEachCheck.
+  //
+  // The contract checks the proof before it writes anything. So each request
+  // reverts with no data, writes no storage, logs nothing and leaves the
+  // balance of the contract as it was.
+  function testProofChecks() public {
+    uint16[4] memory offsets = [uint16(0), 4, 20, 2148];
+    for (uint256 x = 0; x < 3; x++) {
+      for (uint256 i = 0; i < offsets.length; i++) {
+        bytes memory req = flip(makeRequest(x), inputSize() + offsets[i]);
 
-    vm.etch(verifier, hashVerifier(keccak256(expected)));
-    addRequest(address(this), req, 1);
+        uint256 balance = addr.balance;
+        vm.record();
+        vm.recordLogs();
+        vm.deal(address(this), 1);
+        (bool ret, bytes memory data) = addr.call{value: 1}(req);
+        assertEq(ret, false, "expected request to fail");
+        assertEq(data.length, 0, "expected no return data");
 
-    // The same verifier rejects any other input.
-    addFailedRequest(address(this), flip(req, 0), 1);
-    vm.etch(verifier, hashVerifier(keccak256(bytes.concat(expected, hex"00"))));
-    addFailedRequest(address(this), req, 1);
-  }
-
-  // testVerifierNotDeployed checks that requests are rejected when there is no
-  // code at the verifier's address. A call to such an address succeeds and
-  // returns nothing.
-  function testVerifierNotDeployed() public {
-    vm.etch(verifier, "");
-    addFailedRequest(address(this), makeRequest(0), 1);
-
-    // The contract reads the verifier's result from memory 0, which holds the
-    // start of the pubkey when nothing is returned. A pubkey that starts with
-    // the word 1 must not pass for a result.
-    addFailedRequest(address(this), startsWithOne(makeRequest(0)), 1);
-  }
-
-  // testVerifierResult checks that the contract accepts a request only when
-  // the call to the verifier succeeds and returns the 32-byte word 1.
-  function testVerifierResult() public {
-    bytes memory req = makeRequest(0);
-    bytes memory one = startsWithOne(req);
-
-    // STOP: succeeds and returns nothing
-    vm.etch(verifier, hex"00");
-    addFailedRequest(address(this), req, 1);
-    addFailedRequest(address(this), one, 1);
-
-    // revert(0, 0)
-    vm.etch(verifier, hex"5f5ffd");
-    addFailedRequest(address(this), req, 1);
-    addFailedRequest(address(this), one, 1);
-
-    // mstore(0, 1); revert(0, 32): reverts with the word 1
-    vm.etch(verifier, hex"60015f5260205ffd");
-    addFailedRequest(address(this), req, 1);
-
-    // mstore(0, 0); return(0, 32): returns the word 0
-    vm.etch(verifier, hex"5f5f5260205ff3");
-    addFailedRequest(address(this), req, 1);
-    addFailedRequest(address(this), one, 1);
-
-    // mstore(0, 2); return(0, 32): returns the word 2
-    vm.etch(verifier, hex"60025f5260205ff3");
-    addFailedRequest(address(this), req, 1);
-
-    // mstore(0, 1); return(0, 64): returns the word 1 and 32 more bytes
-    vm.etch(verifier, hex"60015f5260405ff3");
-    addFailedRequest(address(this), req, 1);
-
-    // mstore(0, 1); return(1, 31): returns the low 31 bytes of the word 1
-    vm.etch(verifier, hex"60015f52601f6001f3");
-    addFailedRequest(address(this), req, 1);
-    addFailedRequest(address(this), one, 1);
-
-    // sstore(0, 1); mstore(0, 1); return(0, 32): fails, since the verifier is
-    // called with STATICCALL. A write in a static call takes all the gas of
-    // the call, so the request is sent with a gas limit.
-    vm.etch(verifier, hex"60015f5560015f5260205ff3");
-    (bool ret,) = addr.call{value: 1, gas: 1_000_000}(req);
-    assertEq(ret, false, "expected request to fail");
-
-    assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
-
-    // mstore(0, 1); return(0, 32): returns the word 1
-    vm.etch(verifier, hex"60015f5260205ff3");
-    addRequest(address(this), req, 1);
-  }
-
-  // testVerifierDeployment checks that the verifier's init code deploys the
-  // runtime code the tests use.
-  function testVerifierDeployment() public {
-    address deployed = deploy(readHex(string.concat(vectors_dir, "ctor.hex")));
-    assertEq(deployed.code, verifier.code);
+        (, bytes32[] memory writes) = vm.accesses(addr);
+        assertEq(writes.length, 0, "unexpected slot written");
+        assertEq(vm.getRecordedLogs().length, 0, "unexpected log");
+        assertEq(addr.balance, balance, "unexpected balance");
+      }
+      addRequest(sender(x), makeRequest(x), 1);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -786,8 +737,9 @@ abstract contract PQRegistrationTest is Test {
     // Send request from address.
     vm.deal(from, value);
     vm.prank(from);
-    (bool ret,) = addr.call{value: value}(req);
+    (bool ret, bytes memory data) = addr.call{value: value}(req);
     assertEq(ret, true, "expected call to succeed");
+    assertEq(data.length, 0, "expected no return data");
 
     // Verify the request count and the queue data were updated correctly.
     assertStorage(count_slot, count+1, "unexpected request count");
@@ -866,24 +818,6 @@ abstract contract PQRegistrationTest is Test {
     for (uint256 i = start; i < start+len; i++) {
       out[i] = other[i];
     }
-  }
-
-  // startsWithOne returns a copy of req whose first 32 bytes are the word 1.
-  function startsWithOne(bytes memory req) internal pure returns (bytes memory out) {
-    out = bytes.concat(req);
-    assembly {
-      mstore(add(out, 32), 1)
-    }
-  }
-
-  // hashVerifier returns the code of a verifier that returns 1 if the hash of
-  // its calldata is the given one, and 0 otherwise:
-  //
-  //   calldatacopy(0, 0, calldatasize)
-  //   mstore(0, keccak256(0, calldatasize) == hash)
-  //   return(0, 32)
-  function hashVerifier(bytes32 hash) internal pure returns (bytes memory) {
-    return abi.encodePacked(hex"365f5f37365f207f", hash, hex"145f5260205ff3");
   }
 
   // deploy runs init code and returns the address of the created contract.
