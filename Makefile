@@ -51,9 +51,11 @@ build: $(GEAS)
 	$(GEAS) -a -no-nl -o bytecode/pq_builder_registrations/main.hex src/pq_builder_registrations/main.eas
 	$(GEAS) -a -no-nl -o bytecode/pq_builder_registrations/ctor.hex src/pq_builder_registrations/ctor.eas
 
-	# test helper
+	# test helpers
 	mkdir -p bytecode/fake_expo_test
 	$(GEAS) -a -no-nl -o bytecode/fake_expo_test/main.hex src/common/fake_expo_test.eas
+	mkdir -p bytecode/leanxmss_test
+	$(GEAS) -a -no-nl -o bytecode/leanxmss_test/main.hex src/common/leanxmss_test.eas
 
 checksums: build
 	shasum -a 256 -c checksums.txt
