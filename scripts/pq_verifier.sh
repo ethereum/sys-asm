@@ -1,14 +1,14 @@
 #!/bin/bash
-# Copies the EIP-8483 proof of possession verifier from a checkout of
-# leanxmss-evm-verifier into test/vectors/pq_proof_of_possession/.
+# Copies the test vectors of the EIP-8483 proof of possession from a checkout of
+# leanxmss-evm-verifier.
 #
 #     ./scripts/pq_verifier.sh <path to leanxmss-evm-verifier>
 #
-# The verifier is the Solidity contract that the pq_validator_registrations and
-# pq_builder_registrations contracts call. It is built there, with the compiler
-# settings pinned in its contracts/foundry.toml. This script writes its runtime
-# code (main.hex), its init code (ctor.hex), the proofs of possession the tests
-# use (leanxmss_pop.json) and the commit they come from (COMMIT).
+# It writes to test/vectors/pq_proof_of_possession/ the proofs of possession
+# the contract tests use (leanxmss_pop.json), the `verify` cases at leaf 0
+# (verify/) and the commit of the checkout (COMMIT). It also replaces
+# test/vectors/ethlib/ with EthLib's `verify` cases and the EthLib commit they
+# come from, as that repository has them.
 set -euo pipefail
 
 if [ $# -ne 1 ]; then
@@ -16,23 +16,28 @@ if [ $# -ne 1 ]; then
   exit 1
 fi
 
-src=$(cd "$1" && pwd)
-dest="$(cd "$(dirname "$0")/.." && pwd)/test/vectors/pq_proof_of_possession"
-dist=$(mktemp -d)
-trap 'rm -rf "$dist"' EXIT
+vectors=contracts/test/vectors
+src=$(cd "$1" && pwd)/$vectors
+root=$(cd "$(dirname "$0")/.." && pwd)
+pop="$root/test/vectors/pq_proof_of_possession"
+ethlib="$root/test/vectors/ethlib"
 
-"$src/contracts/scripts/export-bytecode.sh" "$dist"
+mkdir -p "$pop"
+cp "$src/leanxmss_pop.json" "$pop/leanxmss_pop.json"
 
-# The exported files are 0x-prefixed. The .hex files here have no prefix, like
-# the ones in bytecode/.
-mkdir -p "$dest"
-printf '%s' "$(sed 's/^0x//' "$dist/PQProofOfPossession.bin-runtime")" > "$dest/main.hex"
-printf '%s' "$(sed 's/^0x//' "$dist/PQProofOfPossession.bin")" > "$dest/ctor.hex"
-cp "$src/contracts/test/vectors/leanxmss_pop.json" "$dest/leanxmss_pop.json"
+# The directories of cases are replaced, so a case that was removed there
+# doesn't stay here.
+rm -rf "$pop/verify" "$ethlib"
+cp -R "$src/leaf0/verify" "$pop/verify"
+mkdir -p "$ethlib/xmss"
+cp -R "$src/ethlib/xmss/verify" "$ethlib/xmss/verify"
+cp "$src/ethlib/COMMIT" "$ethlib/COMMIT"
 
-commit=$(git -C "$src" rev-parse HEAD)
-if [ -n "$(git -C "$src" status --porcelain)" ]; then
+# Only the vectors are copied, so the commit is theirs unless one of them has
+# a change that isn't committed.
+commit=$(git -C "$1" rev-parse HEAD)
+if [ -n "$(git -C "$1" status --porcelain -- "$vectors")" ]; then
   commit="$commit-dirty"
 fi
-echo "$commit" > "$dest/COMMIT"
-echo "copied the proof of possession verifier at $commit"
+echo "$commit" > "$pop/COMMIT"
+echo "copied the proof of possession vectors at $commit"
