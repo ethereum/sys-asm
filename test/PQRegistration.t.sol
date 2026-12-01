@@ -908,6 +908,6 @@ contract PQBuilderRegistrationTest is PQRegistrationTest {
   }
 
   function maxPerBlock() internal pure override returns (uint256) {
-    return 16;
+    return 1024;
   }
 }

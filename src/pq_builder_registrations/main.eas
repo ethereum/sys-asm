@@ -48,8 +48,14 @@
 
 #define PRE_FORK_FEE = 500000000000000 ; 0.0005 ETH
 #define MIN_FEE = 1
+
+;;; The fee rises with the requests added above TARGET_PER_BLOCK, and the system
+;;; call dequeues up to MAX_PER_BLOCK. The maximum is the one of the validator
+;;; contract, far above the target. Before the fork nothing is dequeued and a
+;;; block fits hundreds of requests, so the queue has to drain faster than it
+;;; can be filled.
 #define TARGET_PER_BLOCK = 2
-#define MAX_PER_BLOCK = 16
+#define MAX_PER_BLOCK = 1024
 #define FEE_UPDATE_FRACTION = 17
 
 #define INPUT_SIZE = 80    ; the size of (pubkey ++ pq_data)
