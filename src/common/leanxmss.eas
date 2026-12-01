@@ -54,6 +54,17 @@
 ;;;    was, without a copy.
 ;;;  - A path node is written before its sibling, which goes over what came
 ;;;    with the node.
+;;;
+;;; Three of these writes end exactly at the start of what follows them in
+;;; memory, which they must not overwrite:
+;;;
+;;;  - The index of a step in Y is written at 0xb0, up to 0xd0, where Z starts.
+;;;  - The index of a step in Z is written at 0x100, up to 0x120, where the
+;;;    input of the leaf starts.
+;;;  - The end of the last chain is written at 0x4d0, up to 0x4f0, where the
+;;;    siblings start.
+;;;
+;;; X is written up to 0x60, by the digest of the bottom layer.
 
 #define mem_x = 0x00         ; a step that leaves position 2, the digest and the path nodes
 #define mem_y = 0x80         ; a step that leaves position 1
@@ -176,6 +187,11 @@ layer:                       ; [digest, pa]
 
     ;; Sum the digits in pairs, then per byte, then the bytes by a product.
     ;; With the last 6 digits at zero, this is the sum of the first 58.
+    ;;
+    ;; No sum carries into the one next to it. A pair of digits sums to at
+    ;; most 6 in its 4 bits, and the two pairs of a byte to at most 12. The
+    ;; product by 0x0101..01 puts the sum of the 16 bytes, which is at most
+    ;; 192, in byte 16 of the word. That is the high byte of its low half.
     push 0x33333333333333333333333333333333 ; [m, digits, digest, pa]
     dup2                     ; [digits, m, digits, digest, pa]
     push 2                   ; [2, digits, m, digits, digest, pa]
