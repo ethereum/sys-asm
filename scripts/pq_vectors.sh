@@ -2,7 +2,7 @@
 # Copies the test vectors of the EIP-8483 proof of possession from a checkout of
 # leanxmss-evm-verifier.
 #
-#     ./scripts/pq_verifier.sh <path to leanxmss-evm-verifier>
+#     ./scripts/pq_vectors.sh <path to leanxmss-evm-verifier>
 #
 # It writes to test/vectors/pq_proof_of_possession/ the proofs of possession
 # the contract tests use (leanxmss_pop.json), the `verify` cases at leaf 0

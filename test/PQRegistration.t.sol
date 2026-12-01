@@ -23,7 +23,7 @@ string constant vectors_dir = "test/vectors/pq_proof_of_possession/";
 // pq_data and in the fee and queue parameters.
 //
 // The requests carry proofs of possession generated in leanxmss-evm-verifier,
-// which scripts/pq_verifier.sh copies into test/vectors/pq_proof_of_possession/.
+// which scripts/pq_vectors.sh copies into test/vectors/pq_proof_of_possession/.
 // The contracts verify them with the code of src/common/leanxmss.eas, which
 // test/LeanXmss.t.sol tests through a wrapper.
 //

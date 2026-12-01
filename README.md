@@ -79,7 +79,7 @@ cases at leaf 0 in the same format, and the proofs of possession that the
 contract tests send. To update them from a checkout of that repository, run:
 
 ```console
-$ ./scripts/pq_verifier.sh ../leanxmss-evm-verifier
+$ ./scripts/pq_vectors.sh ../leanxmss-evm-verifier
 ```
 
 The script records the commit it copied from in
