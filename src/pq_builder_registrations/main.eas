@@ -164,7 +164,7 @@ handle_input:
     ;; signs binds that key to the builder public key and to the chain: it is
     ;; a hash over the chain id and the input, which is the first 80 bytes of
     ;; the request.
-    %PopMessage            ; [message]
+    %ProofMessage          ; [message]
     %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE) ; []
 
     ;; The request pays the fee and its proof is valid, so increment the

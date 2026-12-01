@@ -166,7 +166,7 @@ handle_input:
     ;; it signs binds that key to the validator public key and to the chain:
     ;; it is a hash over the chain id and the first 80 bytes of the request.
     ;; The proof does not sign pq_data[32:64].
-    %PopMessage            ; [message]
+    %ProofMessage          ; [message]
     %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE) ; []
 
     ;; The request pays the fee and its proof is valid, so increment the

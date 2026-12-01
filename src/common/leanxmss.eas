@@ -4,7 +4,7 @@
 ;;; %LeanXmssVerify(key, sig) takes a 32-byte message on the stack. It reverts
 ;;; with no data unless the signature at calldata offset sig is a signature of
 ;;; the message at leaf index 0, under the public key at calldata offset key.
-;;; The caller checks the size of the calldata. %PopMessage computes the
+;;; The caller checks the size of the calldata. %ProofMessage computes the
 ;;; message of a proof of possession.
 ;;;
 ;;; The scheme is two layers of XMSS trees of height 16 over one-time keys of
@@ -101,13 +101,13 @@
 
 #define pop_domain = .keccak256("leanXMSS registration proof of possession v1")
 
-;;; PopMessage computes the message that a proof of possession signs:
+;;; ProofMessage computes the message that a proof of possession signs:
 ;;;
 ;;;     keccak256(pop_domain ++ chain_id ++ calldata[0:80])
 ;;;
 ;;; with the chain id as a 32-byte word. The 80 bytes are the public key that
 ;;; is registered and the leanXMSS public key. It writes memory from 0 to 0x90.
-#define %PopMessage {        ; []
+#define %ProofMessage {      ; []
     push pop_domain          ; [domain]
     push 0                   ; [0, domain]
     mstore                   ; []
