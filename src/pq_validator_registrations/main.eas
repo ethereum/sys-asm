@@ -50,7 +50,12 @@
 
 #define PRE_FORK_FEE = 500000000000000 ; 0.0005 ETH
 #define MIN_FEE = 1
-#define TARGET_PER_BLOCK = 128
+
+;;; The fee rises with the requests added above TARGET_PER_BLOCK, and the system
+;;; call dequeues up to MAX_PER_BLOCK. The target must stay below the maximum.
+;;; More requests than the maximum can fit in a block, so the fee is what keeps
+;;; the queue from growing.
+#define TARGET_PER_BLOCK = 512
 #define MAX_PER_BLOCK = 1024
 #define FEE_UPDATE_FRACTION = 17
 

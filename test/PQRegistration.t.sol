@@ -456,7 +456,8 @@ abstract contract PQRegistrationTest is Test {
   // block above the target over to the next blocks as excess, and that the
   // excess decays by the target in every block without requests.
   function testFeeAcrossBlocks() public {
-    uint256 count = 3*targetPerBlock() + 1;
+    // More requests than the target, and no more than one system call reads.
+    uint256 count = min(3*targetPerBlock() + 1, maxPerBlock());
     for (uint256 i = 0; i < count; i++) {
       addRequest(sender(i), makeRequest(i), getCurrentFee());
     }
@@ -851,7 +852,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
   }
 
   function targetPerBlock() internal pure override returns (uint256) {
-    return 128;
+    return 512;
   }
 
   function maxPerBlock() internal pure override returns (uint256) {
