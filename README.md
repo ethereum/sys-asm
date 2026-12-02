@@ -73,10 +73,10 @@ such as geth's `evm`, put the calldata in hex in `input.hex` and run:
 $ evm run --codefile bytecode/leanxmss_test/main.hex --inputfile input.hex
 ```
 
-The tests replay vectors from [leanxmss-evm-verifier][lxev], which has a
-Solidity verifier for any leaf index. They are EthLib's `verify` cases, more
-cases at leaf 0 in the same format, and the proofs of possession that the
-contract tests send. To update them from a checkout of that repository, run:
+The tests replay vectors from [leanxmss-evm-verifier][lxev]. They are EthLib's
+`verify` cases, more cases at leaf 0 in the same format, and the proofs of
+possession that the contract tests send. To update them from a checkout of that
+repository, run:
 
 ```console
 $ ./scripts/pq_vectors.sh ../leanxmss-evm-verifier

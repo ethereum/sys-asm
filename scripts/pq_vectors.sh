@@ -33,6 +33,10 @@ mkdir -p "$ethlib/xmss"
 cp -R "$src/ethlib/xmss/verify" "$ethlib/xmss/verify"
 cp "$src/ethlib/COMMIT" "$ethlib/COMMIT"
 
+# The format.md of each directory describes its cases. It stays in that
+# repository.
+rm -f "$pop/verify/format.md" "$ethlib/xmss/verify/format.md"
+
 # Only the vectors are copied, so the commit is theirs unless one of them has
 # a change that isn't committed.
 commit=$(git -C "$1" rev-parse HEAD)

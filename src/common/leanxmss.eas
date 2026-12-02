@@ -30,9 +30,6 @@
 ;;; The signature verifies when the root of the top layer is the public key's.
 ;;; That is 172 hashes.
 ;;;
-;;; The code follows the Solidity verifier of leanxmss-evm-verifier, which
-;;; works at any leaf index, and keeps its memory layout.
-;;;
 ;;; Names that start with a lower-case letter are local to this file.
 
 ;;; ----------------------------------------------------------------------------
@@ -40,39 +37,32 @@
 ;;; ----------------------------------------------------------------------------
 
 ;;; A hash value is 16 bytes, kept in the high half of a word. MSTORE writes it
-;;; with the 16 bytes that follow it in its word, and the layout is chosen so
-;;; that those land where they don't matter:
+;;; with the 16 bytes that follow it in its word. The buffers have room for
+;;; those bytes, so a write never reaches another buffer, and the copy of the
+;;; layer is only read. Within a buffer, the next write covers them:
 ;;;
 ;;;  - The input of a chain step is P | A, the value and the chain index. A is
 ;;;    the address of the hash, which only depends on the layer and on the
 ;;;    position the step leaves. So there is one buffer per position, and its
 ;;;    P | A is written once per layer. A step writes the value and then the
 ;;;    index over what came with the value.
-;;;  - The end of a chain goes 16 bytes below where its value was, and the
-;;;    chains are done in order. What comes with an end then lands on the value
-;;;    that chain just read, and the input of the leaf ends up where the layer
-;;;    was, without a copy.
+;;;  - The ends of the chains are written in order, 16 bytes apart. What comes
+;;;    with an end lands where the next one goes, and after the last one there
+;;;    is room.
 ;;;  - A path node is written before its sibling, which goes over what came
 ;;;    with the node.
 ;;;
-;;; Three of these writes end exactly at the start of what follows them in
-;;; memory, which they must not overwrite:
-;;;
-;;;  - The index of a step in Y is written at 0xb0, up to 0xd0, where Z starts.
-;;;  - The index of a step in Z is written at 0x100, up to 0x120, where the
-;;;    input of the leaf starts.
-;;;  - The end of the last chain is written at 0x4d0, up to 0x4f0, where the
-;;;    siblings start.
-;;;
-;;; X is written up to 0x60, by the digest of the bottom layer.
+;;; X is written up to 0x60, by the digest of the bottom layer, Y up to 0xd0, Z
+;;; up to 0x150 and the ends up to 0x550.
 
 #define mem_x = 0x00         ; a step that leaves position 2, the digest and the path nodes
 #define mem_y = 0x80         ; a step that leaves position 1
-#define mem_z = 0xd0         ; a step that leaves position 0
-#define mem_leaf = 0x120     ; the leaf: its P | A, then the 58 chain ends
-#define mem_layer = 0x140    ; the layer of the signature: its randomizer
-#define mem_values = 0x150   ; its 58 chain values
-#define mem_siblings = 0x4f0 ; its 16 siblings, up to 0x5f0
+#define mem_z = 0x100        ; a step that leaves position 0
+#define mem_leaf = 0x180     ; the leaf: its P | A
+#define mem_ends = 0x1a0     ; and its 58 chain ends, up to 0x540
+#define mem_layer = 0x580    ; the layer of the signature: its randomizer
+#define mem_values = 0x590   ; its 58 chain values
+#define mem_siblings = 0x930 ; its 16 siblings, up to 0xa30
 
 #define layer_size = 1200    ; the size of a layer of the signature
 #define leaf_size = 960      ; the size of the input of the leaf
@@ -129,7 +119,7 @@
 
 ;;; LeanXmssVerify reverts with no data unless the signature verifies. key and
 ;;; sig are the calldata offsets of the public key and of the signature. It
-;;; writes memory from 0 to 0x5f0, and reads it up to 0x600.
+;;; writes memory from 0 to 0xa30, and reads it up to 0xa40.
 ;;;
 ;;; pa is P | A for the layer being verified: the parameter, and the flag of
 ;;; the top layer once the bottom one is done. The two layers run the same
@@ -266,8 +256,8 @@ pass:                        ; [ptr, digest, pa]
     %chain(1)                ; [ptr, d, threes, digest, pa]
 
     ;; The 58 chains are 14 bytes and a half, so the loop ends in the middle
-    ;; of its 15th pass. It must not do the two chains that would follow: they
-    ;; would write their ends over the first sibling.
+    ;; of its 15th pass. The other two positions of that byte aren't chains:
+    ;; what follows the 58 values in the layer are the siblings.
     dup1                     ; [ptr, ptr, d, threes, digest, pa]
     push chains_end          ; [end, ptr, ptr, d, threes, digest, pa]
     eq                       ; [end == ptr, ptr, d, threes, digest, pa]
@@ -401,11 +391,11 @@ from2:                       ; [v, ptr, d, threes]
     %step(mem_x)             ; [v, ptr, d, threes]
 end:                         ; [v, ptr, d, threes]
 
-    ;; The end of the chain goes 16 bytes below its value, and ptr moves to
+    ;; The end of the chain goes to the input of the leaf, and ptr moves to
     ;; the next chain.
     dup2                     ; [ptr, v, ptr, d, threes]
-    push mem_layer           ; [layer, ptr, v, ptr, d, threes]
-    add                      ; [layer+ptr, v, ptr, d, threes]
+    push mem_ends            ; [ends, ptr, v, ptr, d, threes]
+    add                      ; [ends+ptr, v, ptr, d, threes]
     mstore                   ; [ptr, d, threes]
     push 16                  ; [16, ptr, d, threes]
     add                      ; [ptr, d, threes]

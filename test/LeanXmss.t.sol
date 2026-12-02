@@ -64,7 +64,8 @@ contract LeanXmssTest is Test {
 
   // testLeafZeroCases runs the `verify` cases at leaf 0. They come from
   // leanxmss-evm-verifier in the format of EthLib's, and the format.md next to
-  // them says how each one is built. The name of a case starts with its kind:
+  // them there says how each one is built. The name of a case starts with its
+  // kind:
   //
   //  - valid: signatures that verify. The chain loop has a block for each of
   //    the four positions of a chain in a byte of the digest, and a block
