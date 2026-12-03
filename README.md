@@ -55,6 +55,41 @@ You can also use the `forge` tool directly, but be aware that tests rely on the
 bytecode created by `make build`, so you must recompile the contracts before running
 tests.
 
+## The EIP-8483 verifier
+
+The EIP-8483 contracts, `pq_validator_registrations` and
+`pq_builder_registrations`, take a leanXMSS signature with every request, as a
+proof of possession of the key it registers. The signature has to be at leaf 0
+of the key, which each contract checks. They verify it with the code in
+`src/common/leanxmss.eas`, which both include. That code verifies a signature
+at any reserved leaf, one of the first 2^15 of a key. The consensus specs
+reserve them for the messages that have no leaf of their own.
+
+`src/common/leanxmss_test.eas` wraps the verifier for the tests, as
+`fake_expo_test.eas` does for the fake exponential. It takes
+`key ++ message ++ signature` as calldata, returns the word 1 when the signature
+verifies, and reverts otherwise. To run an input through it with another EVM,
+such as geth's `evm`, put the calldata in hex in `input.hex` and run:
+
+```console
+$ evm run --codefile bytecode/leanxmss_test/main.hex --inputfile input.hex
+```
+
+The tests replay vectors from [leanxmss-evm-verifier][lxev]. They are EthLib's
+`verify` cases, more cases in the same format, and the proofs of possession
+that the contract tests send. The other cases are for a verifier at the
+reserved leaves: one set at leaf 0, at the last reserved leaf and at one in
+between, signatures by leanVM at the reserved leaves and past them, and cases
+that only the check of the leaf index rejects. To update them from a checkout
+of that repository, run:
+
+```console
+$ ./scripts/pq_vectors.sh ../leanxmss-evm-verifier
+```
+
+The script records the commit it copied from in
+`test/vectors/pq_proof_of_possession/COMMIT`.
+
 ## Deployment
 
 System contracts are typically deployed using [Nick's method][nm] for predictable
@@ -97,5 +132,6 @@ to the network.
 [7002]: https://eips.ethereum.org/EIPS/eip-7002
 [7251]: https://eips.ethereum.org/EIPS/eip-7251
 [foundry]: https://getfoundry.sh/
+[lxev]: https://github.com/ethereum/leanxmss-evm-verifier
 [forge]: https://github.com/foundry-rs/foundry/blob/master/forge
 [nm]: https://yamenmerhi.medium.com/nicks-method-ethereum-keyless-execution-168a6659479c
