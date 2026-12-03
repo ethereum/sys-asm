@@ -252,15 +252,40 @@ contract LeanXmssTest is Test {
     checkChangedBit(validInput());
   }
 
-  // testChangedBitAtReservedLeaf does the same for an input at a reserved leaf
-  // other than leaf 0, where some nodes of the path are right children. A
-  // changed bit of its index gives another reserved leaf, or a leaf that
-  // isn't reserved.
+  // testChangedBitAtReservedLeaf does the same for two inputs at reserved
+  // leaves other than leaf 0, where every node of the bottom path is a left
+  // child. At the last reserved leaf every one is a right child, and at the
+  // drawn leaf some are. A changed bit of the index gives another reserved
+  // leaf, or a leaf that isn't reserved.
   function testChangedBitAtReservedLeaf() public {
-    VerifyCase memory c = loadReservedCase("drawn_0");
-    assertTrue(leafIndex(c) != 0, c.name);
+    VerifyCase memory c = loadReservedCase("last");
+    assertEq(leafIndex(c), reserved_leaves - 1, c.name);
     accept(inputOf(c), c.name);
     checkChangedBit(inputOf(c));
+
+    c = loadReservedCase("drawn_0");
+    assertTrue(leafIndex(c) != 0 && leafIndex(c) != reserved_leaves - 1, c.name);
+    accept(inputOf(c), c.name);
+    checkChangedBit(inputOf(c));
+  }
+
+  // testChangedIndexBitAtReservedLeaves checks that a signature at a reserved
+  // leaf is rejected with one bit of its index changed, for each of the 32
+  // bits and each of the 83 cases at a reserved leaf. The index is then of
+  // another leaf, reserved or not, and the signature isn't one at that leaf.
+  function testChangedIndexBitAtReservedLeaves() public {
+    VerifyCase[] memory cases = loadCases(reserved_dir);
+    uint256 atReservedLeaf;
+    for (uint256 i = 0; i < cases.length; i++) {
+      VerifyCase memory c = cases[i];
+      if (leafIndex(c) >= reserved_leaves) {
+        continue;
+      }
+      atReservedLeaf++;
+      accept(inputOf(c), c.name);
+      checkChangedBits(inputOf(c), 8*(key_size + message_size), 32, c.name);
+    }
+    assertEq(atReservedLeaf, 83, "unexpected number of cases at a reserved leaf");
   }
 
   // testInputSize checks that calldata of any size other than an input's is
@@ -347,10 +372,16 @@ contract LeanXmssTest is Test {
   // checkChangedBit asserts that the wrapper rejects an input with one bit
   // changed, for every bit of it.
   function checkChangedBit(bytes memory data) internal {
-    for (uint256 bit = 0; bit < 8*data.length; bit++) {
+    checkChangedBits(data, 0, 8*data.length, "an input");
+  }
+
+  // checkChangedBits asserts that the wrapper rejects an input with one bit
+  // changed, for each of the count bits that start at bit first.
+  function checkChangedBits(bytes memory data, uint256 first, uint256 count, string memory name) internal {
+    for (uint256 bit = first; bit < first + count; bit++) {
       bytes1 mask = bytes1(uint8(0x80 >> (bit % 8)));
       data[bit / 8] ^= mask;
-      reject(data, string.concat("changed bit ", vm.toString(bit % 8), " of byte ", vm.toString(bit / 8)));
+      reject(data, string.concat(name, " with bit ", vm.toString(bit % 8), " of byte ", vm.toString(bit / 8), " changed"));
       data[bit / 8] ^= mask;
     }
   }
