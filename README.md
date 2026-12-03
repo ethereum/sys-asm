@@ -59,9 +59,11 @@ tests.
 
 The EIP-8483 contracts, `pq_validator_registrations` and
 `pq_builder_registrations`, take a leanXMSS signature with every request, as a
-proof of possession of the key it registers. They verify it with the code in
-`src/common/leanxmss.eas`, which both include. That code only verifies a
-signature at leaf index 0, which is the leaf of a proof of possession.
+proof of possession of the key it registers. The signature has to be at leaf 0
+of the key, which each contract checks. They verify it with the code in
+`src/common/leanxmss.eas`, which both include. That code verifies a signature
+at any reserved leaf, one of the first 2^15 of a key. The consensus specs
+reserve them for the messages that have no leaf of their own.
 
 `src/common/leanxmss_test.eas` wraps the verifier for the tests, as
 `fake_expo_test.eas` does for the fake exponential. It takes

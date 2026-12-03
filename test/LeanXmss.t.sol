@@ -11,6 +11,10 @@ uint256 constant key_size = 32;
 uint256 constant message_size = 32;
 uint256 constant signature_size = 2404;
 
+// The reserved leaves of a key are its first 2^15, XMSS_RESERVED_LEAVES in the
+// consensus specs.
+uint32 constant reserved_leaves = 1 << 15;
+
 string constant ethlib_dir = "test/vectors/ethlib/xmss/verify";
 string constant leaf0_dir = "test/vectors/pq_proof_of_possession/verify";
 
@@ -29,37 +33,39 @@ struct VerifyCase {
 // LeanXmssTest tests the leanXMSS verifier of src/common/leanxmss.eas through
 // its wrapper, src/common/leanxmss_test.eas. The wrapper takes
 // key ++ message ++ signature as calldata. It returns the word 1 when the
-// signature verifies at leaf 0, and reverts with no data otherwise.
+// signature verifies at a reserved leaf, and reverts with no data otherwise.
 contract LeanXmssTest is Test {
   function setUp() public {
     vm.etch(leanXmss, vm.parseBytes(vm.readFile("bytecode/leanxmss_test/main.hex")));
   }
 
   // testEthLibCases runs EthLib's `verify` cases. The verifier only accepts a
-  // signature at leaf 0, and two of the cases are there: valid_first_leaf,
-  // which it accepts, and zero_inputs. Of the other 38, four have a field of
-  // the wrong length and 34 are at another leaf. So today these cases cover
-  // one accepted signature, the size of the calldata and the check of the leaf
-  // index. testLeafZeroCases covers the checks that come after it.
+  // signature at a reserved leaf, and two of the cases are at one, leaf 0:
+  // valid_first_leaf, which it accepts, and zero_inputs. Of the other 38, four
+  // have a field of the wrong length and 34 are at a leaf that isn't reserved.
+  // So today these cases cover one accepted signature, the size of the
+  // calldata and the check of the leaf index. testLeafZeroCases covers the
+  // checks that come after it.
   function testEthLibCases() public {
     VerifyCase[] memory cases = loadCases(ethlib_dir);
     assertEq(cases.length, 40, "unexpected number of cases");
 
     uint256 accepted;
-    uint256 atLeafZero;
+    uint256 atReservedLeaf;
     for (uint256 i = 0; i < cases.length; i++) {
       VerifyCase memory c = cases[i];
       if (expected(c)) {
         assertEq(c.name, "verify_valid_first_leaf", "unexpected accepted case");
         accepted++;
       }
-      if (rightSize(c) && leafIndex(c) == 0) {
-        atLeafZero++;
+      if (rightSize(c) && leafIndex(c) < reserved_leaves) {
+        assertEq(leafIndex(c), 0, c.name);
+        atReservedLeaf++;
       }
       check(c);
     }
     assertEq(accepted, 1, "expected one accepted case");
-    assertEq(atLeafZero, 2, "unexpected number of cases at leaf 0");
+    assertEq(atReservedLeaf, 2, "unexpected number of cases at a reserved leaf");
   }
 
   // testLeafZeroCases runs the `verify` cases at leaf 0. They come from
@@ -117,13 +123,7 @@ contract LeanXmssTest is Test {
   // and a layer is a randomizer, 58 chain values and 16 siblings of 16 bytes
   // each. So the bottom layer starts at byte 68 and the top one at byte 1268.
   function testChangedBit() public {
-    bytes memory input = validInput();
-    for (uint256 bit = 0; bit < 8*input.length; bit++) {
-      bytes1 mask = bytes1(uint8(0x80 >> (bit % 8)));
-      input[bit / 8] ^= mask;
-      reject(input, string.concat("changed bit ", vm.toString(bit % 8), " of byte ", vm.toString(bit / 8)));
-      input[bit / 8] ^= mask;
-    }
+    checkChangedBit(validInput());
   }
 
   // testInputSize checks that calldata of any size other than an input's is
@@ -165,18 +165,33 @@ contract LeanXmssTest is Test {
   // asserts that the wrapper accepts the case when it should, and that it
   // rejects it when it shouldn't.
   function check(VerifyCase memory c) internal {
-    bytes memory input = bytes.concat(c.key, c.message, c.signature);
     // A field of the wrong length must give calldata of the wrong size. With
     // the right size, the wrapper would read the fields at other offsets.
     if (!rightSize(c)) {
-      assertTrue(input.length != key_size + message_size + signature_size, c.name);
+      assertTrue(inputOf(c).length != key_size + message_size + signature_size, c.name);
     }
 
     if (expected(c)) {
-      accept(input, c.name);
+      accept(inputOf(c), c.name);
     } else {
-      reject(input, c.name);
+      reject(inputOf(c), c.name);
     }
+  }
+
+  // checkChangedBit asserts that the wrapper rejects an input with one bit
+  // changed, for every bit of it.
+  function checkChangedBit(bytes memory data) internal {
+    for (uint256 bit = 0; bit < 8*data.length; bit++) {
+      bytes1 mask = bytes1(uint8(0x80 >> (bit % 8)));
+      data[bit / 8] ^= mask;
+      reject(data, string.concat("changed bit ", vm.toString(bit % 8), " of byte ", vm.toString(bit / 8)));
+      data[bit / 8] ^= mask;
+    }
+  }
+
+  // inputOf returns the input of a case: its three fields.
+  function inputOf(VerifyCase memory c) internal pure returns (bytes memory) {
+    return bytes.concat(c.key, c.message, c.signature);
   }
 
   // accept asserts that the wrapper returns the word 1 for an input.
@@ -195,23 +210,23 @@ contract LeanXmssTest is Test {
 
   // validInput returns the input of valid_first_leaf, EthLib's valid case at
   // leaf 0, after checking that the wrapper accepts it.
-  function validInput() internal returns (bytes memory input) {
+  function validInput() internal returns (bytes memory data) {
     VerifyCase memory c = loadCase(string.concat(ethlib_dir, "/verify_valid_first_leaf"));
-    input = bytes.concat(c.key, c.message, c.signature);
-    accept(input, c.name);
+    data = inputOf(c);
+    accept(data, c.name);
   }
 
   // expected returns whether the wrapper accepts a case: its signature
-  // verifies and is at leaf 0.
+  // verifies and is at a reserved leaf.
   function expected(VerifyCase memory c) internal pure returns (bool) {
-    return c.output && leafIndex(c) == 0;
+    return c.output && leafIndex(c) < reserved_leaves;
   }
 
   // leafIndex returns the leaf index of a case's signature, which is its
-  // first four bytes. They are little-endian, and the tests only compare the
-  // index with zero.
+  // first four bytes, little-endian.
   function leafIndex(VerifyCase memory c) internal pure returns (uint32) {
-    return uint32(bytes4(c.signature));
+    bytes memory s = c.signature;
+    return uint32(uint8(s[0])) | uint32(uint8(s[1])) << 8 | uint32(uint8(s[2])) << 16 | uint32(uint8(s[3])) << 24;
   }
 
   // rightSize returns whether the three fields of a case have the size the

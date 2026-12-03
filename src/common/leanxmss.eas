@@ -1,11 +1,12 @@
-;;; leanXMSS signature verification at leaf 0, for the proof of possession of
-;;; EIP-8483.
+;;; leanXMSS signature verification at a reserved leaf, for the proof of
+;;; possession of EIP-8483.
 ;;;
 ;;; %LeanXmssVerify(key, sig) takes a 32-byte message on the stack. It reverts
 ;;; with no data unless the signature at calldata offset sig is a signature of
-;;; the message at leaf index 0, under the public key at calldata offset key.
-;;; The caller checks the size of the calldata. %ProofMessage computes the
-;;; message of a proof of possession.
+;;; the message at a reserved leaf, under the public key at calldata offset
+;;; key. The reserved leaves are the first 2^15 of a key, XMSS_RESERVED_LEAVES
+;;; in the consensus specs. The caller checks the size of the calldata.
+;;; %ProofMessage computes the message of a proof of possession.
 ;;;
 ;;; The scheme is two layers of XMSS trees of height 16 over one-time keys of
 ;;; 58 hash chains with 4 positions each, on Keccak-256 truncated to 16 bytes.
@@ -24,8 +25,13 @@
 ;;;   2. Chain i starts at the position its digit gives and ends at position 3,
 ;;;      so its value in the signature is hashed 3 minus the digit times.
 ;;;   3. The leaf is the hash of the 58 chain ends.
-;;;   4. The leaf and the 16 siblings reach a root. At leaf 0 every node on the
-;;;      path is a left child.
+;;;   4. The leaf and the 16 siblings reach a root. The leaf is at level 0,
+;;;      and the node of level l on the path is a right child when bit l of
+;;;      the index of the layer's key is set.
+;;;
+;;; The key of the bottom layer has the leaf index. The key of the top layer
+;;; has the index of the bottom tree, which is zero at a reserved leaf, since
+;;; the reserved leaves are half of the first bottom tree.
 ;;;
 ;;; The signature verifies when the root of the top layer is the public key's.
 ;;; That is 172 hashes.
@@ -49,8 +55,9 @@
 ;;;  - The ends of the chains are written in order, 16 bytes apart. What comes
 ;;;    with an end lands where the next one goes, and after the last one there
 ;;;    is room.
-;;;  - A path node is written before its sibling, which goes over what came
-;;;    with the node.
+;;;  - A path node is written before its sibling. What comes with the node
+;;;    lands where the sibling goes, or past the hash input, and the sibling is
+;;;    copied as 16 bytes.
 ;;;
 ;;; X is written up to 0x60, by the digest of the bottom layer, Y up to 0xd0, Z
 ;;; up to 0x150 and the ends up to 0x550.
@@ -75,7 +82,8 @@
 ;;; The first word of a hash input is P | A: the parameter in its high half and
 ;;; the address in its low half. In that word, the type of the hash is at bit
 ;;; 64, the level of a path node at bit 88 and the flag of the top layer at bit
-;;; 79. The address also has the leaf index, which is zero here.
+;;; 79. The address starts with four bytes of index, little-endian: the index
+;;; of the layer's key, and for a path node its index on its level.
 
 #define step_from_0 = 1 << 64  ; a chain step, plus 32 times the position it leaves
 #define step_from_1 = 33 << 64
@@ -84,6 +92,18 @@
 #define tree_type = 3 << 64
 #define digest_type = 12 << 64
 #define top_layer = 1 << 79
+
+;;; The leaf index is the first four bytes of the signature, little-endian, and
+;;; a reserved leaf is below 2^15. With the four bytes read as one number, a
+;;; reserved leaf has these bits at zero: the high bit of the second byte and
+;;; the last two bytes.
+#define not_reserved = 0x0080ffff
+
+;;; The hash input of a path node is in X: P | A and the two children.
+#define node_index = mem_x + 0x10 ; the index of the node, in two bytes
+#define node_level = mem_x + 0x14 ; its level
+#define node_left = mem_x + 0x20  ; its left child
+#define node_right = mem_x + 0x30 ; its right child
 
 ;;; ----------------------------------------------------------------------------
 ;;; PROOF OF POSSESSION --------------------------------------------------------
@@ -119,25 +139,33 @@
 
 ;;; LeanXmssVerify reverts with no data unless the signature verifies. key and
 ;;; sig are the calldata offsets of the public key and of the signature. It
-;;; writes memory from 0 to 0xa30, and reads it up to 0xa40.
+;;; writes memory from 0 to 0xa30, and reads nothing past it.
 ;;;
-;;; pa is P | A for the layer being verified: the parameter, and the flag of
-;;; the top layer once the bottom one is done. The two layers run the same
-;;; code.
+;;; pa is P | A for the layer being verified: the parameter, the index of the
+;;; layer's key, and the flag of the top layer once the bottom one is done. The
+;;; two layers run the same code.
 #define %LeanXmssVerify(key, sig) { ; [message]
-    ;; The leaf index is the first four bytes of the signature. It must be
-    ;; zero.
+    ;; The leaf index is the first four bytes of the signature. It must be a
+    ;; reserved leaf.
     push $sig                ; [sig, message]
     calldataload             ; [sig[0:32], message]
     push 224                 ; [224, sig[0:32], message]
     shr                      ; [index, message]
-    jumpi @fail              ; [message]
+    dup1                     ; [index, index, message]
+    push not_reserved        ; [mask, index, index, message]
+    and                      ; [index & mask, index, message]
+    jumpi @fail              ; [index, message]
 
-    ;; The parameter is the second half of the public key.
-    push $key                ; [key, message]
-    calldataload             ; [pubkey, message]
-    push 128                 ; [128, pubkey, message]
-    shl                      ; [pa, message]
+    ;; The parameter is the second half of the public key. The key of the
+    ;; bottom layer has the leaf index, so the address starts with the four
+    ;; bytes of the index as they are in the signature.
+    push 96                  ; [96, index, message]
+    shl                      ; [a, message]
+    push $key                ; [key, a, message]
+    calldataload             ; [pubkey, a, message]
+    push 128                 ; [128, pubkey, a, message]
+    shl                      ; [p, a, message]
+    or                       ; [pa, message]
 
     ;; Copy the bottom layer.
     push layer_size          ; [size, pa, message]
@@ -282,29 +310,45 @@ leaf:                        ; [ptr, d, threes, digest, pa]
     push mem_leaf            ; [leaf, size, pa]
     keccak256                ; [node, pa]
 
-    ;; The path. Every node is a left child, so its hash input is P | A, the
-    ;; node and its sibling. Only the level changes in P | A.
+    ;; The path. The hash input of a node is P | A and its two children. Only
+    ;; the level and the index of the node change in P | A.
     dup2                     ; [pa, node, pa]
     push tree_type           ; [type, pa, node, pa]
     or                       ; [pa|type, node, pa]
     push mem_x               ; [x, pa|type, node, pa]
     mstore                   ; [node, pa]
-    %level(1)                ; [node, pa]
-    %level(2)                ; [node, pa]
-    %level(3)                ; [node, pa]
-    %level(4)                ; [node, pa]
-    %level(5)                ; [node, pa]
-    %level(6)                ; [node, pa]
-    %level(7)                ; [node, pa]
-    %level(8)                ; [node, pa]
-    %level(9)                ; [node, pa]
-    %level(10)               ; [node, pa]
-    %level(11)               ; [node, pa]
-    %level(12)               ; [node, pa]
-    %level(13)               ; [node, pa]
-    %level(14)               ; [node, pa]
-    %level(15)               ; [node, pa]
-    %level(16)               ; [node, pa]
+
+    ;; j is the index of node on its level. It starts as the index of the
+    ;; layer's key, which is in the first two bytes of the address in pa. The
+    ;; other two are zero.
+    dup2                     ; [pa, node, pa]
+    push 16                  ; [16, pa, node, pa]
+    byte                     ; [low, node, pa]
+    dup3                     ; [pa, low, node, pa]
+    push 17                  ; [17, pa, low, node, pa]
+    byte                     ; [high, low, node, pa]
+    push 8                   ; [8, high, low, node, pa]
+    shl                      ; [high<<8, low, node, pa]
+    or                       ; [j, node, pa]
+    swap1                    ; [node, j, pa]
+    %level(1)                ; [node, j, pa]
+    %level(2)                ; [node, j, pa]
+    %level(3)                ; [node, j, pa]
+    %level(4)                ; [node, j, pa]
+    %level(5)                ; [node, j, pa]
+    %level(6)                ; [node, j, pa]
+    %level(7)                ; [node, j, pa]
+    %level(8)                ; [node, j, pa]
+    %level(9)                ; [node, j, pa]
+    %level(10)               ; [node, j, pa]
+    %level(11)               ; [node, j, pa]
+    %level(12)               ; [node, j, pa]
+    %level(13)               ; [node, j, pa]
+    %level(14)               ; [node, j, pa]
+    %level(15)               ; [node, j, pa]
+    %level(16)               ; [node, j, pa]
+    swap1                    ; [j, node, pa]
+    pop                      ; [node, pa]
 
     ;; node is the root of the layer. After the top layer, compare it with the
     ;; public key's.
@@ -313,10 +357,15 @@ leaf:                        ; [ptr, d, threes, digest, pa]
     and                      ; [pa & flag, node, pa]
     jumpi @compare           ; [node, pa]
 
-    ;; The top layer signs the root of the bottom one. Set its flag in P | A
-    ;; and copy the layer.
+    ;; The top layer signs the root of the bottom one, with the key that has
+    ;; the index of the bottom tree. That index is zero, so the address only
+    ;; has the flag of the top layer. Copy the layer.
     swap1                    ; [pa, node]
-    push top_layer           ; [flag, pa, node]
+    push 128                 ; [128, pa, node]
+    shr                      ; [pa>>128, node]
+    push 128                 ; [128, pa>>128, node]
+    shl                      ; [p, node]
+    push top_layer           ; [flag, p, node]
     or                       ; [pa, node]
     push layer_size          ; [size, pa, node]
     push $sig + 4 + layer_size ; [ost, size, pa, node]
@@ -417,18 +466,49 @@ end:                         ; [v, ptr, d, threes]
     keccak256                ; [v, ptr]
 }
 
-;;; level hashes node with its sibling into the node of level l, from 1 to 16.
-#define %level(l) {          ; [node]
-    push $l                  ; [l, node]
-    push mem_x + 0x14        ; [0x14, l, node]
-    mstore8                  ; [node]
-    push mem_x + 0x20        ; [0x20, node]
-    mstore                   ; []
-    push mem_siblings + 16 * ($l - 1) ; [ost]
-    mload                    ; [sibling]
-    push mem_x + 0x30        ; [0x30, sibling]
-    mstore                   ; []
-    push 0x40                ; [0x40]
-    push mem_x               ; [0, 0x40]
-    keccak256                ; [node]
+;;; level hashes node with its sibling into their parent, the node of level l,
+;;; from 1 to 16. j is the index of node on its level, and level leaves the
+;;; index of the parent.
+;;;
+;;; node is a right child when j is odd. s is 16 then and zero otherwise, so
+;;; the xor with s swaps the places of the two children. node is written
+;;; first: the 16 bytes that come with it land where its sibling goes, or past
+;;; the hash input. The sibling is copied as 16 bytes.
+#define %level(l) {          ; [node, j]
+    dup2                     ; [j, node, j]
+    push 1                   ; [1, j, node, j]
+    and                      ; [j & 1, node, j]
+    push 4                   ; [4, j & 1, node, j]
+    shl                      ; [s, node, j]
+    swap1                    ; [node, s, j]
+    dup2                     ; [s, node, s, j]
+    push node_left           ; [left, s, node, s, j]
+    xor                      ; [left^s, node, s, j]
+    mstore                   ; [s, j]
+    push 16                  ; [16, s, j]
+    push mem_siblings + 16 * ($l - 1) ; [ost, 16, s, j]
+    dup3                     ; [s, ost, 16, s, j]
+    push node_right          ; [right, s, ost, 16, s, j]
+    xor                      ; [right^s, ost, 16, s, j]
+    mcopy                    ; [s, j]
+    pop                      ; [j]
+
+    ;; The index of the parent is half of j. It goes in the address as two
+    ;; bytes, the low one first.
+    push 1                   ; [1, j]
+    shr                      ; [j]
+    dup1                     ; [j, j]
+    push node_index          ; [index, j, j]
+    mstore8                  ; [j]
+    dup1                     ; [j, j]
+    push 8                   ; [8, j, j]
+    shr                      ; [j>>8, j]
+    push node_index + 1      ; [index+1, j>>8, j]
+    mstore8                  ; [j]
+    push $l                  ; [l, j]
+    push node_level          ; [level, l, j]
+    mstore8                  ; [j]
+    push 0x40                ; [0x40, j]
+    push mem_x               ; [x, 0x40, j]
+    keccak256                ; [node, j]
 }

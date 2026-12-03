@@ -1,6 +1,6 @@
 ;;; leanxmss wrapper for testing,
 ;;; takes key ++ message ++ signature from calldata, returns 1 to the caller
-;;; when the signature verifies at leaf 0 and reverts otherwise
+;;; when the signature verifies at a reserved leaf and reverts otherwise
 
 #pragma target "prague"
 

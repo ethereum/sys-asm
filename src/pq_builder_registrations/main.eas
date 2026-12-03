@@ -170,6 +170,16 @@ handle_input:
     ;; signs binds that key to the builder public key and to the chain: it is
     ;; a hash over the chain id and the input, which is the first 80 bytes of
     ;; the request.
+
+    ;; The proof has to be at leaf 0, and the verifier accepts a signature at
+    ;; any reserved leaf, so the contract checks the leaf here. The leaf index
+    ;; is the first four bytes of the proof.
+    push INPUT_SIZE        ; [proof_offset]
+    calldataload           ; [proof[0:32]]
+    push 224               ; [224, proof[0:32]]
+    shr                    ; [leaf_index]
+    jumpi @revert          ; []
+
     %ProofMessage          ; [message]
     %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE) ; []
 

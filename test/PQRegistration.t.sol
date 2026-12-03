@@ -284,7 +284,7 @@ abstract contract PQRegistrationTest is Test {
   // contract makes on a proof, in the order it makes them. Each request is a
   // valid one with one bit of its proof changed:
   //
-  //  - in byte 0, of the leaf index. The proof is no longer at leaf 0.
+  //  - in byte 3, of the leaf index. The proof is no longer at leaf 0.
   //  - in byte 4, of the randomizer of the bottom layer. The digest of that
   //    layer isn't a codeword.
   //  - in byte 20, of the first chain value of the bottom layer. Its digest is
@@ -294,14 +294,14 @@ abstract contract PQRegistrationTest is Test {
   //    the same codewords, and the top layer reaches a root that isn't the
   //    key's.
   //
-  // What each change does to these three proofs was checked with the verifier
-  // of leanxmss-evm-verifier, in its test_ChangedBitReachesEachCheck.
+  // What the last three changes do to these three proofs was checked with the
+  // verifier of leanxmss-evm-verifier, in its test_ChangedBitReachesEachCheck.
   //
   // The contract checks the proof before it writes anything. So each request
   // reverts with no data, writes no storage, logs nothing and leaves the
   // balance of the contract as it was.
   function testProofChecks() public {
-    uint16[4] memory offsets = [uint16(0), 4, 20, 2148];
+    uint16[4] memory offsets = [uint16(3), 4, 20, 2148];
     for (uint256 x = 0; x < 3; x++) {
       for (uint256 i = 0; i < offsets.length; i++) {
         bytes memory req = flip(makeRequest(x), inputSize() + offsets[i]);
