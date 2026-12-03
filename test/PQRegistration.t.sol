@@ -232,14 +232,44 @@ abstract contract PQRegistrationTest is Test {
       addFailedRequest(address(this), flip(req, inputSize() + ost), 1);
     }
 
-    // a signature of the same message at leaf 1, where a proof must be at leaf 0
-    addFailedRequest(address(this), makeRequestAt(".wrongLeaf"), 1);
-
     // a signature of the message without its domain
     addFailedRequest(address(this), makeRequestAt(".noDomain"), 1);
 
     assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
     addRequest(address(this), req, 1);
+  }
+
+  // testProofAtOtherLeaf checks that a proof is rejected at a reserved leaf
+  // other than leaf 0. The vectors have the message of the first proof signed
+  // at the last reserved leaf and at each leaf 2^k below it, which is one
+  // signature for each bit of the index of a reserved leaf. The verifier
+  // accepts all of them, as testProofVectors of test/LeanXmss.t.sol checks, so
+  // it is the contract's check of the leaf that rejects them.
+  function testProofAtOtherLeaf() public {
+    uint256 reserved = vm.parseJsonUint(vectors, ".reservedLeaves");
+    assertEq(reserved, 1 << 15);
+
+    addFailedRequest(address(this), makeRequestAtLeaf(".leafOne", 1), 1);
+    addFailedRequest(address(this), makeRequestAtLeaf(".lastReservedLeaf", reserved - 1), 1);
+    for (uint256 k = 0; k < 15; k++) {
+      string memory key = string.concat(".leafPowersOfTwo[", vm.toString(k), "]");
+      addFailedRequest(address(this), makeRequestAtLeaf(key, 1 << k), 1);
+    }
+
+    // the same input with its proof at leaf 0
+    assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
+    addRequest(address(this), makeRequest(0), 1);
+  }
+
+  // testProofPastReservedLeaves checks that a signature of the message of a
+  // proof is rejected at a leaf that isn't reserved. The vectors have the
+  // message of the first proof signed at the first such leaf, and
+  // testProofVectors of test/LeanXmss.t.sol checks that the signature verifies
+  // there.
+  function testProofPastReservedLeaves() public {
+    uint256 reserved = vm.parseJsonUint(vectors, ".reservedLeaves");
+    addFailedRequest(address(this), makeRequestAtLeaf(".notReservedLeaf", reserved), 1);
+    assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
   }
 
   // testProofOtherChain checks that a proof is only valid on the chain it was
@@ -799,6 +829,14 @@ abstract contract PQRegistrationTest is Test {
       data = abi.encodePacked(xmss, keccak256(abi.encodePacked("vrf", xmss)));
     }
     return bytes.concat(pk, data, proof);
+  }
+
+  // makeRequestAtLeaf builds the request of a signature of the vectors file
+  // that has the input of the first proof, at another leaf.
+  function makeRequestAtLeaf(string memory key, uint256 leaf) internal view returns (bytes memory req) {
+    req = makeRequestAt(key);
+    assertEq(vm.parseJsonUint(vectors, string.concat(key, ".leafIndex")), leaf, key);
+    assertEq(slice(req, 0, inputSize()), slice(makeRequest(0), 0, inputSize()), "expected the input of the first proof");
   }
 
   // makeRecord returns the record of a request: source_address ++ input.
