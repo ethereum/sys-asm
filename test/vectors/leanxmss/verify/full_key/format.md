@@ -61,5 +61,5 @@ Their output is `false`.
 
 ## What the cases don't cover
 
-- A full key at leaf 0, where a proof of possession is, and at the last leaf. Both need a sibling that only the tree of the key has.
+- A full key at leaf 0 and at the last leaf. Both need a sibling that only the tree of the key has.
 - Another full key. This one and its tree are leanVM's.

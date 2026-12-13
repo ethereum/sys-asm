@@ -63,11 +63,11 @@ proof of possession of the key it registers. They verify it with the code in
 `src/common/leanxmss.eas`, which both include. That code follows leanVM's
 leanXMSS at its release `bindings-v0.23.0-beta.3`: one XMSS tree of height 32,
 a public key of 36 bytes and a signature of 1894. It verifies a signature at
-any leaf of a key. A proof of possession has to be at leaf 0, which each
-contract checks before it runs the verifier.
+any leaf of a key, and both contracts accept a proof of possession at any
+leaf.
 
-The verifier is 674 bytes of the runtime code of each contract, which is 1,297
-bytes for validators and 1,275 for builders. A verification is 103 hashes and
+The verifier is 674 bytes of the runtime code of each contract, which is 1,287
+bytes for validators and 1,265 for builders. A verification is 103 hashes and
 takes about 18k gas.
 
 The tests run the verifier through four wrappers in `src/common/`, as
@@ -77,8 +77,9 @@ The tests run the verifier through four wrappers in `src/common/`, as
   the word 1 when the signature verifies, and reverts otherwise.
 - `leanxmss_builder_test.eas` and `leanxmss_validator_test.eas` do the same
   with the key and the signature at the calldata offsets of a request of each
-  contract, and in memory that isn't zero. A contract only runs the verifier
-  at leaf 0, so these two run it at the other leaves with the same offsets.
+  contract, and in memory that isn't zero. They run every `verify` case at
+  those offsets and check that the verifier doesn't read or write past
+  `LeanXmssMemoryEnd`.
 - `leanxmss_codeword_test.eas` takes a hash, and returns the word 1 when its
   first 18 bytes pass the verifier's check of the digest.
 
@@ -90,7 +91,7 @@ $ evm run --codefile bytecode/leanxmss_test/main.hex --inputfile input.hex
 ```
 
 The tests replay the vectors of [leanxmss-evm-verifier][lxev], copied to
-`test/vectors/leanxmss/`. They are 756 `verify` cases, of which 233 verify,
+`test/vectors/leanxmss/`. They are 733 `verify` cases, of which 210 verify,
 and `leanxmss_pop.json`, with the proofs of possession and the other requests
 that the contract tests send. The `README.md` of the copy says what each file
 is. To update the copy from a checkout of that repository, run:

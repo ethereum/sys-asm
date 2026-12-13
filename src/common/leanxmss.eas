@@ -4,10 +4,9 @@
 ;;; words [msg_lo, msg_hi], where msg_hi is the first 32 bytes and msg_lo has
 ;;; the last 4 bytes in its low 32 bits. It jumps to fail unless the 1894 bytes
 ;;; at calldata offset sig are a signature of the message under the 36-byte
-;;; public key at calldata offset key. It verifies at any leaf of the key, so a
-;;; caller that only takes some leaves checks the leaf index itself. The caller
-;;; also checks the size of the calldata. %LeanXmssCodeword is its check of the
-;;; digest, which the tests also run by itself. %ProofMessage computes the
+;;; public key at calldata offset key. It verifies at any leaf of the key. The
+;;; caller checks the size of the calldata. %LeanXmssCodeword is its check of
+;;; the digest, which the tests also run by itself. %ProofMessage computes the
 ;;; 36-byte message of a proof of possession.
 ;;;
 ;;; The scheme is one XMSS tree of height 32 over WOTS+C one-time keys of 72

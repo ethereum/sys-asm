@@ -68,7 +68,6 @@ A one-time key signs one digest, so each case has a message of its own and no tw
 | `high_ones` | `2^32 - 2^k`, in `high_ones_<k>`, for `k` from 2 to 30 (29 cases) | `pruned` |
 | `named` | the leaf in the name, as `leaf_<8 hex digits>` (16 cases) | `pruned` |
 | `drawn` | drawn from a hash (32 cases) | `pruned` |
-| `arms_leaf0` | 0 (enough signatures to cover all 288 arms) | `pruned` |
 | `range` | 16 of the first 2^16, under one key | `range` |
 | `top_split` | `0x7fffffff` and `0x80000000`, under one key | `range` |
 | `unusual_bytes` | 0, `0xffffffff` and `0xa5c37e19` (11 cases) | `built` |
@@ -93,14 +92,7 @@ Every node of the path is a left child at the first and a right child at the sec
 The third is the leaf of leanVM's test signature, and here it is under a key of ours.
 
 The 16-bit boundary leaves are in these families: `0x00010000` is `bit_16`, `0x0000ffff` is `low_ones_16`, `0x0001ffff` is `low_ones_17`, `0xffff0000` is `high_ones_16` and `0xfffeffff` is `all_but_bit_16`.
-
-### Leaf 0
-
-A proof of possession is at leaf 0, so that is the only leaf that the registration contracts give their verifier.
-A verifier with its own code for each chain has four arms per chain, one for each digit.
-The `arms_leaf0` cases are at leaf 0, each under a key of its own, and together with `leaf_00000000` they have each of the 72 chains at each of the 4 digits (288 arms).
-The generator signs candidates in a fixed order and keeps the ones that take an arm which leaf 0 didn't have yet.
-The cases at the other leaves take the 288 arms too.
+Together, the cases of this suite take each of the 72 chains at each of the 4 digits (all 288 arms of an unrolled verifier).
 
 ### Keys over a range
 

@@ -166,20 +166,10 @@ handle_input:
     jumpi @revert          ; []
 
     ;; Check the proof of possession before anything is written. It is a
-    ;; leanXMSS signature at leaf 0, by the key in pq_data. The message it
+    ;; leanXMSS signature at any leaf, by the key in pq_data. The message it
     ;; signs binds that key to the builder public key and to the chain: it is
     ;; a hash over the chain id and the input, which is the first 84 bytes of
     ;; the request, padded with four zero bytes to 36 bytes.
-
-    ;; The proof has to be at leaf 0, and the verifier accepts a signature at
-    ;; any leaf, so the contract checks the leaf here. The leaf index is the
-    ;; first four bytes of the proof.
-    push INPUT_SIZE        ; [proof_offset]
-    calldataload           ; [proof[0:32]]
-    push 224               ; [224, proof[0:32]]
-    shr                    ; [leaf_index]
-    jumpi @revert          ; []
-
     %ProofMessage          ; [msg_lo, msg_hi]
     %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE, @revert) ; []
 

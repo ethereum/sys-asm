@@ -47,8 +47,8 @@ struct Family {
 
 // LeanXmssVectors reads the vectors.
 abstract contract LeanXmssVectors is Test {
-  uint256 constant case_count = 756;
-  uint256 constant valid_count = 233;
+  uint256 constant case_count = 733;
+  uint256 constant valid_count = 210;
 
   // casePaths returns the directory of every case, from cases.json, which is
   // the list of them.
@@ -126,7 +126,7 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
   // cases.json. The first three are leanVM's 12 cases, and the others are the
   // suites of leanxmss-evm-verifier.
   function families() internal pure returns (Family[] memory f) {
-    f = new Family[](51);
+    f = new Family[](50);
     uint256 n;
     f[n++] = Family("leanvm", "valid", 1);
     f[n++] = Family("leanvm", "changed_byte", 9);
@@ -137,7 +137,6 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
     f[n++] = Family("valid", "high_ones", 29);
     f[n++] = Family("valid", "named", 16);
     f[n++] = Family("valid", "drawn", 32);
-    f[n++] = Family("valid", "arms_leaf0", 23);
     f[n++] = Family("valid", "range", 16);
     f[n++] = Family("valid", "top_split", 2);
     f[n++] = Family("valid", "unusual_bytes", 11);
@@ -236,7 +235,7 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
   }
 
   // testOutputsAndLeaves checks cases.json against the file of each case: the
-  // output, and the leaf index of the signature. 233 cases verify.
+  // output, and the leaf index of the signature. 210 cases verify.
   function testOutputsAndLeaves() public view {
     string memory list = vm.readFile(string.concat(vectors_dir, "cases.json"));
     string[] memory paths = strings(list, ".cases[*].path");
@@ -281,7 +280,6 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
   //  - low_ones and high_ones: the low bits set up to one place, and the high
   //    bits set from one place.
   //  - named: leaf 0, the last leaf, leanVM's 0xa5c37e19 and other patterns.
-  //  - arms_leaf0: leaf 0, with the chains at other digits.
   //  - top_split: the last leaf under the left child of the root and the
   //    first under the right one.
   function testLeavesOfValidCases() public view {
@@ -304,9 +302,6 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
       checkLeaf(string.concat("leaf_", digits), named[i]);
     }
 
-    for (uint256 i = 0; i < 23; i++) {
-      checkLeaf(numbered("arms_leaf0_", i), 0);
-    }
     checkLeaf("top_split_0", 0x7fffffff);
     checkLeaf("top_split_1", 0x80000000);
   }
@@ -357,7 +352,7 @@ abstract contract LeanXmssWrapperTest is LeanXmssVectors {
   // tests --------------------------------------------------------------------
   // --------------------------------------------------------------------------
 
-  // testCases runs every case of the vectors. The wrapper accepts the 233
+  // testCases runs every case of the vectors. The wrapper accepts the 210
   // that verify and rejects the others, of which 23 have a field of the wrong
   // size. The vectors have valid cases at leaves that take each side at each
   // level of the path, and with each of the 72 chains at each of the 4
@@ -798,7 +793,7 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
       }
     }
     // Most of the rejected cases have a codeword too, and fail at the root.
-    assertEq(codewords, 562, "unexpected number of codewords");
+    assertEq(codewords, 539, "unexpected number of codewords");
     assertEq(others, 171, "unexpected number of digests that aren't codewords");
   }
 
