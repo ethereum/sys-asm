@@ -4,12 +4,13 @@ pragma solidity ^0.8.13;
 import "./Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 
-// The two values of the excess slot that aren't an excess. With the inhibitor
-// the queue is disabled. With the pre-fork value, which the constructor
-// stores, no system call was made yet and a request pays the fixed fee.
+// Slot 0 holds the inhibitor while the queue is disabled, and zero otherwise.
+// Slot 1 is unused so the queue starts at the same slot as in the other
+// request contracts. Every request pays the fixed registration_fee.
+uint256 constant inhibitor_slot = 0;
+uint256 constant unused_slot = 1;
 uint256 constant inhibitor = type(uint256).max;
-uint256 constant pre_fork = type(uint256).max - 1;
-uint256 constant pre_fork_fee = 0.0005 ether;
+uint256 constant registration_fee = 0.0005 ether;
 
 uint256 constant pubkey_size = 48;
 uint256 constant signed_size = 84; // pubkey (48) ++ xmss_pubkey (36)
@@ -49,7 +50,7 @@ struct Entry {
 
 // PQRegistrationTest holds the tests shared by the two EIP-8483 contracts, the
 // one for validators and the one for builders. They differ in the size of
-// pq_data and in the fee and queue parameters.
+// pq_data (72 bytes for validators, 36 for builders).
 //
 // The requests come from leanxmss_pop.json, which leanxmss-evm-verifier
 // generates and scripts/pq_vectors.sh copies with the other vectors. It has
@@ -59,8 +60,8 @@ struct Entry {
 // src/common/leanxmss.eas, which test/LeanXmss.t.sol tests through wrappers.
 //
 // setUp puts the runtime code at addr with empty storage, which is the state
-// after the first system call: a zero excess and the dynamic fee. The tests of
-// the fixed fee start with beforeFork.
+// after deployment: the inhibitor slot is zero and every request pays the
+// fixed registration_fee.
 //
 // The runtime code is the one of bytecode/, unless the environment variable
 // that runtimeEnv names has another one, in hex. That is for running these
@@ -71,7 +72,6 @@ abstract contract PQRegistrationTest is Test {
 
   function setUp() public {
     vm.etch(addr, runtime());
-    vm.etch(fakeExpo, readHex("bytecode/fake_expo_test/main.hex"));
     vm.etch(verifier, readHex("bytecode/leanxmss_test/main.hex"));
     vm.etch(codewordCheck, readHex("bytecode/leanxmss_codeword_test/main.hex"));
 
@@ -88,7 +88,6 @@ abstract contract PQRegistrationTest is Test {
   function bytecodeDir() internal pure virtual returns (string memory);
   function runtimeEnv() internal pure virtual returns (string memory);
   function pqDataSize() internal pure virtual returns (uint256);
-  function targetPerBlock() internal pure virtual returns (uint256);
   function maxPerBlock() internal pure virtual returns (uint256);
 
   function inputSize() internal pure returns (uint256) {
@@ -113,48 +112,36 @@ abstract contract PQRegistrationTest is Test {
   function testInvalidRequest() public {
     bytes memory req = makeRequest(0);
 
-    checkRejected(address(this), hex"1234", 1, "request too small");
-    checkRejected(address(this), slice(req, 0, inputSize()), 1, "input without the proof");
-    checkRejected(address(this), slice(req, inputSize(), proof_size), 1, "proof without the input");
-    checkRejected(address(this), slice(req, 0, req.length - 1), 1, "one byte short");
-    checkRejected(address(this), bytes.concat(req, hex"00"), 1, "one byte long");
-    checkRejected(address(this), bytes.concat(hex"deadbeef", req), 1, "ABI-style call (4-byte selector prefix)");
-    checkRejected(address(this), req, 0, "fee too small");
+    checkRejected(address(this), hex"1234", registration_fee, "request too small");
+    checkRejected(address(this), slice(req, 0, inputSize()), registration_fee, "input without the proof");
+    checkRejected(address(this), slice(req, inputSize(), proof_size), registration_fee, "proof without the input");
+    checkRejected(address(this), slice(req, 0, req.length - 1), registration_fee, "one byte short");
+    checkRejected(address(this), bytes.concat(req, hex"00"), registration_fee, "one byte long");
+    checkRejected(address(this), bytes.concat(hex"deadbeef", req), registration_fee, "ABI-style call (4-byte selector prefix)");
+    checkRejected(address(this), req, 0, "zero fee");
+    checkRejected(address(this), req, registration_fee - 1, "fee too small");
 
-    assertStorage(count_slot, 0, "expected no requests enqueued");
+    assertStorage(inhibitor_slot, 0, "expected inhibitor slot unchanged");
+    assertStorage(unused_slot, 0, "expected unused slot unchanged");
     assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
   }
 
   // testRequest verifies a single request is accepted, logged and read
   // successfully, and that the proof is neither stored nor logged.
   function testRequest() public {
-    checkRequest(1);
-  }
-
-  // testRequestBeforeFork verifies the same for a request added before the
-  // first system call, which pays the fixed fee.
-  function testRequestBeforeFork() public {
-    beforeFork();
-    checkRequest(pre_fork_fee);
-  }
-
-  // checkRequest adds a request that pays the given fee and reads it with a
-  // system call.
-  function checkRequest(uint256 fee) internal {
     bytes memory req = makeRequest(1);
     bytes memory record = makeRecord(address(this), req);
     assertEq(record.length, recordSize());
-    uint256 excess = load(excess_slot);
 
     vm.expectEmitAnonymous(false, false, false, false, true);
     assembly {
       log0(add(record, 32), mload(record))
     }
 
-    addRequest(address(this), req, fee);
-    assertStorage(excess_slot, excess, "a request changed the excess slot");
-    assertStorage(count_slot, 1, "unexpected request count");
-    assertEq(addr.balance, fee, "the contract keeps the fee");
+    addRequest(address(this), req, registration_fee);
+    assertStorage(inhibitor_slot, 0, "a request changed the inhibitor slot");
+    assertStorage(unused_slot, 0, "a request changed the unused slot");
+    assertEq(addr.balance, registration_fee, "the contract keeps the fee");
 
     // Nothing is written past the request's slots. The first bytes of the
     // proof would otherwise be in the last slot, and the rest after it.
@@ -168,8 +155,9 @@ abstract contract PQRegistrationTest is Test {
     assertEq(out, record, "unexpected record");
     assertStorage(queue_head_slot, 0, "expected queue head reset");
     assertStorage(queue_tail_slot, 0, "expected queue tail reset");
-    assertStorage(count_slot, 0, "expected request count reset");
-    checkExcess(0);
+    assertStorage(inhibitor_slot, 0, "expected inhibitor slot zero");
+    assertStorage(unused_slot, 0, "expected unused slot zero");
+    assertEq(getCurrentFee(), registration_fee, "unexpected fee");
   }
 
   // testRequestRecordsCaller verifies the recorded source_address is the
@@ -177,7 +165,7 @@ abstract contract PQRegistrationTest is Test {
   function testRequestRecordsCaller() public {
     address caller = 0xCAfEcAfeCAfECaFeCaFecaFecaFECafECafeCaFe;
     bytes memory req = makeRequest(2);
-    addRequest(caller, req, 1);
+    addRequest(caller, req, registration_fee);
 
     bytes memory out = systemCall();
     assertEq(address(bytes20(slice(out, 0, 20))), caller, "source_address must be the caller");
@@ -186,26 +174,27 @@ abstract contract PQRegistrationTest is Test {
 
   // testOverpayment verifies the contract keeps all the value it is sent.
   function testOverpayment() public {
-    addRequest(address(this), makeRequest(0), 5);
-    assertEq(addr.balance, 5);
+    uint256 value = registration_fee + 5;
+    addRequest(address(this), makeRequest(0), value);
+    assertEq(addr.balance, value);
   }
 
-  // testRequestWrites checks that a request writes only the request count, the
-  // queue tail and its own slots, and that the contract logs only the record.
+  // testRequestWrites checks that a request writes only the queue tail and its
+  // own slots (leaving slot 0 and unused slot 1 untouched), and that the
+  // contract logs only the record.
   function testRequestWrites() public {
     for (uint256 i = 0; i < 3; i++) {
       bytes memory req = makeRequest(i);
       vm.record();
       vm.recordLogs();
-      (bool ret,) = send(address(this), req, 1);
+      (bool ret,) = send(address(this), req, registration_fee);
       assertEq(ret, true, "expected call to succeed");
 
       uint256 first = queue_storage_offset + i*slotsPerItem();
       (, bytes32[] memory writes) = vm.accesses(addr);
       for (uint256 w = 0; w < writes.length; w++) {
         uint256 slot = uint256(writes[w]);
-        bool header = slot == count_slot || slot == queue_tail_slot;
-        assertTrue(header || (slot >= first && slot < first + slotsPerItem()), "unexpected slot written");
+        assertTrue(slot == queue_tail_slot || (slot >= first && slot < first + slotsPerItem()), "unexpected slot written");
       }
 
       // EIP-7708 also logs the transfer of the fee, so only the logs of the
@@ -237,24 +226,10 @@ abstract contract PQRegistrationTest is Test {
   // and the signature verifies for M: its digest is a codeword and its path
   // reaches the root of the key.
 
-  // testEveryEntry sends the request of every entry of the vectors file, with
-  // the dynamic fee. The contract accepts the ones that the file says
-  // register, and rejects the others.
-  function testEveryEntry() public {
-    checkEveryEntry(false);
-  }
-
-  // testEveryEntryBeforeFork does the same before the first system call, with
-  // the fixed fee.
-  function testEveryEntryBeforeFork() public {
-    beforeFork();
-    checkEveryEntry(true);
-  }
-
-  // checkEveryEntry sends the 29 requests of the vectors file. Four of them
+  // testEveryEntry sends the 29 requests of the vectors file. Four of them
   // register: the three proofs (at leaves 0, 0xa5c37e19 and 0xffffffff) and
   // zeroLastSibling.
-  function checkEveryEntry(bool fixedFee) internal {
+  function testEveryEntry() public {
     string memory pop = file();
     assertEq(abi.decode(vm.parseJson(pop, ".leftOut"), (string[])).length, 0, "expected no entry left out");
 
@@ -269,10 +244,10 @@ abstract contract PQRegistrationTest is Test {
     for (uint256 l = 0; l < lists.length; l++) {
       assertFalse(vm.keyExistsJson(pop, item(lists[l], sizes[l])), lists[l]);
       for (uint256 i = 0; i < sizes[l]; i++) {
-        registered += checkEntry(pop, item(lists[l], i), fixedFee) ? 1 : 0;
+        registered += checkEntry(pop, item(lists[l], i)) ? 1 : 0;
       }
     }
-    registered += checkEntry(pop, ".zeroLastSibling", fixedFee) ? 1 : 0;
+    registered += checkEntry(pop, ".zeroLastSibling") ? 1 : 0;
     assertEq(registered, 4, "unexpected number of requests that register");
     assertStorage(queue_tail_slot, 4, "unexpected tail");
   }
@@ -280,17 +255,16 @@ abstract contract PQRegistrationTest is Test {
   // checkEntry sends the request of an entry, and returns whether it
   // registers. What the file says about the entry must hold: its signature
   // verifies or not, and any signature that verifies for M registers.
-  function checkEntry(string memory pop, string memory key, bool fixedFee) internal returns (bool) {
+  function checkEntry(string memory pop, string memory key) internal returns (bool) {
     Entry memory e = entry(pop, key);
     assertEq(verifies(e), e.verifies, key);
     assertEq(e.registers, e.verifies && sameBytes(e.message, popMessage(e)), key);
 
     bytes memory req = requestOf(e);
-    uint256 fee = fixedFee ? pre_fork_fee : getCurrentFee();
     if (e.registers) {
-      addRequest(address(this), req, fee);
+      addRequest(address(this), req, registration_fee);
     } else {
-      // The value covers any fee, so the fee isn't what rejects the request.
+      // The value covers the fee, so the fee isn't what rejects the request.
       checkRejected(address(this), req, 1 ether, key);
     }
     return e.registers;
@@ -377,7 +351,7 @@ abstract contract PQRegistrationTest is Test {
     checkRejected(address(this), splice(req, other, inputSize(), proof_size), 1 ether, "the proof of another request");
 
     assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
-    addRequest(address(this), req, 1);
+    addRequest(address(this), req, registration_fee);
   }
 
   // testProofOtherChain checks that a proof is only valid on the chain it was
@@ -402,7 +376,7 @@ abstract contract PQRegistrationTest is Test {
     assertEq(e.message, popMessage(e));
     checkRejected(address(this), makeRequest(0), 1 ether, "a proof for the chain of the file");
     checkRejected(address(this), requestOf(wide), 1 ether, "a proof for the chain with the same low 8 bytes");
-    addRequest(address(this), requestOf(e), 1);
+    addRequest(address(this), requestOf(e), registration_fee);
 
     vm.chainId(1);
     checkRejected(address(this), makeRequest(0), 1 ether, "a proof for the chain of the file");
@@ -418,7 +392,7 @@ abstract contract PQRegistrationTest is Test {
     bytes memory other = bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 72 ? bytes("") : e.pqData, e.signature);
     assertTrue(other.length != requestOf(e).length);
     checkRejected(address(this), other, 1 ether, "a request of the other contract");
-    addRequest(address(this), requestOf(e), 1);
+    addRequest(address(this), requestOf(e), registration_fee);
   }
 
   // testChangedBit checks that the request of each proof is rejected with one
@@ -437,8 +411,6 @@ abstract contract PQRegistrationTest is Test {
     // The state is put back after a request that registers, so those don't
     // fill the queue.
     uint256 snapshot = vm.snapshotState();
-    uint256 fee = getCurrentFee();
-    uint256 count = load(count_slot);
     uint256 tail = load(queue_tail_slot);
     uint256 balance = addr.balance;
     uint256 registered;
@@ -447,10 +419,10 @@ abstract contract PQRegistrationTest is Test {
       bytes1 mask = bytes1(uint8(0x80 >> (bit % 8)));
       req[idx] ^= mask;
       if (idx >= signed_size && idx < inputSize()) {
-        addRequest(address(this), req, fee);
+        addRequest(address(this), req, registration_fee);
         registered++;
         assertTrue(vm.revertToState(snapshot));
-      } else if (!reverts(req, fee)) {
+      } else if (!reverts(req, registration_fee)) {
         revert(string.concat("a request with bit ", vm.toString(bit % 8), " of byte ", vm.toString(idx), " changed registers"));
       }
       req[idx] ^= mask;
@@ -459,10 +431,10 @@ abstract contract PQRegistrationTest is Test {
 
     // None of the rejected requests left anything, and the request as it was
     // registers.
-    assertStorage(count_slot, count, "expected no requests counted");
+    assertStorage(unused_slot, 0, "expected unused slot untouched");
     assertStorage(queue_tail_slot, tail, "expected no requests enqueued");
     assertEq(addr.balance, balance, "expected no fee kept");
-    addRequest(address(this), req, fee);
+    addRequest(address(this), req, registration_fee);
   }
 
   // testRequestSize checks that calldata of any size other than a request's
@@ -506,14 +478,14 @@ abstract contract PQRegistrationTest is Test {
       sizes++;
     }
     assertEq(sizes, req.length + 63, "unexpected number of sizes");
-    addRequest(address(this), req, 1);
+    addRequest(address(this), req, registration_fee);
 
     // The call with no data and no value still returns the fee.
-    assertEq(getCurrentFee(), 1, "unexpected fee");
+    assertEq(getCurrentFee(), registration_fee, "unexpected fee");
   }
 
   // checkWrongSize sends calldata that doesn't have the size of a request,
-  // with a value that covers any fee and with no value. The contract rejects
+  // with a value that covers the fee and with no value. The contract rejects
   // both.
   function checkWrongSize(bytes memory data, string memory err) internal {
     assertTrue(data.length != 0 && data.length != inputSize() + proof_size, err);
@@ -534,7 +506,7 @@ abstract contract PQRegistrationTest is Test {
     assembly ("memory-safe") {
       mstore(req, size)
     }
-    assertTrue(reverts(req, 1), "expected request to fail");
+    assertTrue(reverts(req, registration_fee), "expected request to fail");
     assertTrue(reverts(req, 0), "expected calldata with no value to fail");
   }
 
@@ -567,81 +539,78 @@ abstract contract PQRegistrationTest is Test {
         assertFalse(verifies(changed), "expected a signature that doesn't verify");
         checkRejected(address(this), requestOf(changed), 1 ether, "a proof with a bit changed");
       }
-      addRequest(sender(x), makeRequest(x), 1);
+      addRequest(sender(x), makeRequest(x), registration_fee);
     }
   }
 
   // --------------------------------------------------------------------------
-  // fee before the fork ------------------------------------------------------
+  // deployment, constant fee and queue draining ------------------------------
   // --------------------------------------------------------------------------
 
   // testDeployment checks that the constructor deploys the runtime code and
-  // stores only the pre-fork value, in the excess slot. The contract then
-  // takes requests for the fixed fee as soon as it is deployed.
+  // writes no storage, so the inhibitor slot is zero and the contract takes
+  // requests for the fixed fee as soon as it is deployed.
   function testDeployment() public {
     // The constructor deploys the runtime code of bytecode/, which isn't the
     // one under test when the environment has another.
     vm.skip(vm.envExists(runtimeEnv()), "the runtime code is from the environment");
     address deployed = deploy(readHex(string.concat("bytecode/", bytecodeDir(), "/ctor.hex")));
     assertEq(deployed.code, addr.code);
-    assertEq(vm.load(deployed, bytes32(excess_slot)), bytes32(pre_fork), "expected the pre-fork value in the excess slot");
-    for (uint256 slot = 1; slot < queue_storage_offset + slotsPerItem(); slot++) {
-      assertEq(vm.load(deployed, bytes32(slot)), bytes32(0), "expected no other storage written");
+    for (uint256 slot = 0; slot < queue_storage_offset + slotsPerItem(); slot++) {
+      assertEq(vm.load(deployed, bytes32(slot)), bytes32(0), "expected no storage written");
     }
 
     (bool ret, bytes memory data) = deployed.call{gas: request_gas}("");
     assertEq(ret, true);
-    assertEq(uint256(bytes32(data)), pre_fork_fee, "unexpected fee");
-    (ret,) = deployed.call{value: pre_fork_fee - 1, gas: request_gas}(makeRequest(0));
+    assertEq(uint256(bytes32(data)), registration_fee, "unexpected fee");
+    (ret,) = deployed.call{value: registration_fee - 1, gas: request_gas}(makeRequest(0));
     assertEq(ret, false, "expected request to fail");
-    (ret,) = deployed.call{value: pre_fork_fee, gas: request_gas}(makeRequest(0));
+    (ret,) = deployed.call{value: registration_fee, gas: request_gas}(makeRequest(0));
     assertEq(ret, true, "expected request to succeed");
   }
 
-  // testFeeBeforeFork checks that a request pays the fixed fee until the first
-  // system call, however many requests are added and whatever the block.
-  function testFeeBeforeFork() public {
-    beforeFork();
-
-    // More requests than the target in one block don't raise the fee.
-    uint256 count = targetPerBlock() + 20;
+  // testFeeConstant checks that every request pays the same fixed fee,
+  // regardless of request count, block progression or system calls, and that
+  // slot 0 and unused slot 1 stay zero.
+  function testFeeConstant() public {
+    uint256 count = 20;
     for (uint256 i = 0; i < count; i++) {
-      assertEq(getCurrentFee(), pre_fork_fee, "unexpected fee");
-      checkRejected(sender(i), makeRequest(i), pre_fork_fee - 1);
-      addRequest(sender(i), makeRequest(i), pre_fork_fee);
+      assertEq(getCurrentFee(), registration_fee, "unexpected fee");
+      checkRejected(sender(i), makeRequest(i), registration_fee - 1);
+      addRequest(sender(i), makeRequest(i), registration_fee);
     }
 
-    // Blocks without requests don't lower it.
     vm.roll(block.number + 1000);
-    assertEq(getCurrentFee(), pre_fork_fee, "unexpected fee");
-    checkRejected(sender(count), makeRequest(count), pre_fork_fee - 1);
-    addRequest(sender(count), makeRequest(count), pre_fork_fee);
+    assertEq(getCurrentFee(), registration_fee, "unexpected fee");
+    checkRejected(sender(count), makeRequest(count), registration_fee - 1);
+    addRequest(sender(count), makeRequest(count), registration_fee);
     count++;
 
-    assertStorage(excess_slot, pre_fork, "a request changed the excess slot");
-    assertStorage(count_slot, count, "unexpected request count");
+    assertStorage(inhibitor_slot, 0, "a request changed the inhibitor slot");
+    assertStorage(unused_slot, 0, "a request changed the unused slot");
     assertStorage(queue_tail_slot, count, "unexpected tail");
-    assertEq(addr.balance, count * pre_fork_fee, "the contract keeps the fees");
+    assertEq(addr.balance, count * registration_fee, "the contract keeps the fees");
 
-    // The fee getter rejects value before the fork too, the fixed fee as any
-    // other.
-    assertTrue(reverts("", 1), "fee getter must reject callvalue");
-    assertTrue(reverts("", pre_fork_fee), "fee getter must reject callvalue");
+    checkRecords(systemCall(), 0, count);
+    assertEq(getCurrentFee(), registration_fee, "unexpected fee after system call");
+    checkRejected(sender(count), makeRequest(count), registration_fee - 1);
+    addRequest(sender(count), makeRequest(count), registration_fee);
+    assertStorage(inhibitor_slot, 0, "expected inhibitor slot zero");
+    assertStorage(unused_slot, 0, "expected unused slot zero");
   }
 
-  // testFirstSystemCall queues more requests than a block takes with no system
-  // call, as before the fork that starts it. The first system call returns the
-  // maximum per block, in order, and starts the dynamic fee from a zero excess:
-  // the requests added before it don't count.
-  function testFirstSystemCall() public {
-    beforeFork();
-    uint256 count = maxPerBlock() + targetPerBlock() + 1;
+  // testFullBlockSystemCall queues more requests than one system call dequeues
+  // and verifies that a cold full-block system call fits within the system
+  // call gas limit, returns maxPerBlock records in order, and drains the rest
+  // on the next system call.
+  function testFullBlockSystemCall() public {
+    uint256 count = maxPerBlock() + 20;
     for (uint256 i = 0; i < count; i++) {
-      addRequest(sender(i), makeRequest(i), pre_fork_fee);
+      addRequest(sender(i), makeRequest(i), registration_fee);
     }
     assertStorage(queue_head_slot, 0, "unexpected head");
     assertStorage(queue_tail_slot, count, "unexpected tail");
-    assertStorage(count_slot, count, "unexpected request count");
+    assertStorage(unused_slot, 0, "expected unused slot zero");
 
     // The first system call reads a full block from cold storage, within its
     // gas limit.
@@ -653,14 +622,12 @@ abstract contract PQRegistrationTest is Test {
     checkRecords(out, 0, maxPerBlock());
     assertStorage(queue_head_slot, maxPerBlock(), "unexpected head");
     assertStorage(queue_tail_slot, count, "unexpected tail");
+    assertStorage(inhibitor_slot, 0, "expected inhibitor slot zero");
+    assertStorage(unused_slot, 0, "expected unused slot zero");
 
-    // The requests added before the fork are more than the target, and they
-    // leave no excess.
-    checkExcess(0);
-    assertStorage(count_slot, 0, "expected request count reset");
-
-    // A request now pays the minimum fee, while the queue is still draining.
-    addRequest(sender(count), makeRequest(count), 1);
+    // A request pays the same fixed fee while the queue is still draining.
+    assertEq(getCurrentFee(), registration_fee, "unexpected fee");
+    addRequest(sender(count), makeRequest(count), registration_fee);
 
     // The second system call reads the rest and resets the queue.
     checkRecords(systemCall(), maxPerBlock(), count + 1 - maxPerBlock());
@@ -669,125 +636,18 @@ abstract contract PQRegistrationTest is Test {
     assertEq(systemCall().length, 0, "expected an empty queue");
 
     // New requests go to the start of the queue again.
-    addRequest(sender(count + 1), makeRequest(count + 1), 1);
+    addRequest(sender(count + 1), makeRequest(count + 1), registration_fee);
     checkRecords(systemCall(), count + 1, 1);
   }
-
-  // --------------------------------------------------------------------------
-  // fee after the fork -------------------------------------------------------
-  // --------------------------------------------------------------------------
 
   // testFeeGetterRejectsValue verifies the empty-calldata fee getter reverts
   // when value is attached, preventing accidentally lost funds. That is for
   // any value, so it sends more than one: a getter that only rejected 1 wei
   // would keep the rest.
   function testFeeGetterRejectsValue() public {
-    uint256[4] memory values = [uint256(1), 2, pre_fork_fee, 1 ether];
+    uint256[4] memory values = [uint256(1), 2, registration_fee, 1 ether];
     for (uint256 i = 0; i < values.length; i++) {
       assertTrue(reverts("", values[i]), "fee getter must reject callvalue");
-    }
-  }
-
-  // testFeePerTx checks how fees are computed within a single block. The
-  // requests above the target raise the fee before the system call adds them
-  // to the excess.
-  function testFeePerTx() public {
-    uint256 count = targetPerBlock() + 40;
-    for (uint256 i = 0; i < count; i++) {
-      uint256 fee = getCurrentFee();
-      if (i <= targetPerBlock()) {
-        assertEq(fee, 1, "unexpected fee for request below target");
-      } else {
-        assertEq(fee, computeFee(i - targetPerBlock()), "unexpected fee");
-      }
-      checkRejected(sender(i), makeRequest(i), fee-1);
-      addRequest(sender(i), makeRequest(i), fee);
-    }
-    assertStorage(count_slot, count, "unexpected request count");
-    assertStorage(excess_slot, 0, "only the system call updates the excess");
-  }
-
-  // testFeeAcrossBlocks checks that the system call carries the requests of a
-  // block above the target over to the next blocks as excess, and that the
-  // excess decays by the target in every block without requests.
-  function testFeeAcrossBlocks() public {
-    // More requests than the target, and no more than one system call reads.
-    uint256 count = min(3*targetPerBlock() + 1, maxPerBlock());
-    for (uint256 i = 0; i < count; i++) {
-      addRequest(sender(i), makeRequest(i), getCurrentFee());
-    }
-    checkRecords(systemCall(), 0, count);
-
-    uint256 excess = count - targetPerBlock();
-    checkExcess(excess);
-    assertStorage(count_slot, 0, "expected request count reset");
-
-    // The excess sets the fee of the next block.
-    uint256 fee = computeFee(excess);
-    checkRejected(sender(count), makeRequest(count), fee-1);
-    addRequest(sender(count), makeRequest(count), fee);
-
-    // That block has one request, so the excess decays by the target minus
-    // one. Then it decays by the target in every block without requests.
-    systemCall();
-    excess = excess + 1 - targetPerBlock();
-    checkExcess(excess);
-    while (excess > 0) {
-      systemCall();
-      excess = excess > targetPerBlock() ? excess - targetPerBlock() : 0;
-      checkExcess(excess);
-    }
-  }
-
-  // testFeeAroundTarget checks the fee getter for each request count from 2
-  // below the target to 20 above it, with each excess from 0 to 40. The
-  // requests of a block above the target add to the excess. The fee doesn't
-  // change with every excess: it is 1 up to an excess of 12 and 2 at 13. So a
-  // count that is off by a few only shows with some excesses, and the other
-  // tests of the fee start from a zero excess.
-  function testFeeAroundTarget() public {
-    uint256 target = targetPerBlock();
-    uint256[] memory fees = new uint256[](61);
-    for (uint256 total = 0; total < fees.length; total++) {
-      fees[total] = computeFee(total);
-    }
-    assertEq(fees[12], 1);
-    assertEq(fees[13], 2);
-
-    for (uint256 count = target - 2; count <= target + 20; count++) {
-      for (uint256 excess = 0; excess <= 40; excess++) {
-        vm.store(addr, bytes32(excess_slot), bytes32(excess));
-        vm.store(addr, bytes32(count_slot), bytes32(count));
-        uint256 total = count > target ? excess + count - target : excess;
-        if (getCurrentFee() != fees[total]) {
-          revert(string.concat("unexpected fee with an excess of ", vm.toString(excess), " and a count of ", vm.toString(count)));
-        }
-      }
-    }
-  }
-
-  // testExcessUpdate checks the excess that the system call stores, for an
-  // excess and a request count that are each 0, 1, half the target, the
-  // target minus 1, the target, the target plus 1 and twice the target. The
-  // new excess is their sum minus the target, or zero when the sum isn't
-  // above the target. Some of the pairs are each at the target or below it
-  // with a sum above it.
-  function testExcessUpdate() public {
-    uint256 target = targetPerBlock();
-    uint256[7] memory values = [0, 1, target / 2, target - 1, target, target + 1, 2 * target];
-    for (uint256 i = 0; i < values.length; i++) {
-      for (uint256 j = 0; j < values.length; j++) {
-        uint256 excess = values[i];
-        uint256 count = values[j];
-        vm.store(addr, bytes32(excess_slot), bytes32(excess));
-        vm.store(addr, bytes32(count_slot), bytes32(count));
-        assertEq(systemCall().length, 0);
-        uint256 expected = excess + count > target ? excess + count - target : 0;
-        if (load(excess_slot) != expected) {
-          revert(string.concat("unexpected excess after an excess of ", vm.toString(excess), " and a count of ", vm.toString(count)));
-        }
-        assertStorage(count_slot, 0, "expected request count reset");
-      }
     }
   }
 
@@ -797,86 +657,20 @@ abstract contract PQRegistrationTest is Test {
 
   // testSystemCallWithInput verifies that a system call with input drains the
   // queue and stores the inhibitor to prevent further additions, and that a
-  // system call with no input re-enables the queue with a zero excess.
+  // system call with no input re-enables the queue.
   function testSystemCallWithInput() public {
-    uint256 count = targetPerBlock() + 2;
+    uint256 count = 5;
     for (uint256 i = 0; i < count; i++) {
-      addRequest(sender(i), makeRequest(i), getCurrentFee());
+      addRequest(sender(i), makeRequest(i), registration_fee);
     }
-    disableAndEnable(count);
-  }
 
-  // testSystemCallWithInputBeforeFork verifies the same when the system call
-  // with input is the first one. Re-enabling the queue then starts the dynamic
-  // fee, and the fixed fee doesn't come back.
-  function testSystemCallWithInputBeforeFork() public {
-    beforeFork();
-    uint256 count = targetPerBlock() + 2;
-    for (uint256 i = 0; i < count; i++) {
-      addRequest(sender(i), makeRequest(i), pre_fork_fee);
-    }
-    disableAndEnable(count);
-  }
-
-  // testSystemCallInputs checks that a system call with any input disables
-  // the queue, and still returns the records. The contract only looks at the
-  // size of the input, so the inputs here are the ones a check of its content
-  // or of one size would take otherwise: a zero byte, two bytes, a zero word,
-  // and zeros and a request of the size of a request.
-  function testSystemCallInputs() public {
-    bytes memory req = makeRequest(0);
-    bytes[5] memory inputs = [bytes(hex"00"), hex"0000", new bytes(32), new bytes(req.length), req];
-    for (uint256 i = 0; i < inputs.length; i++) {
-      addRequest(sender(i), makeRequest(i), 1);
-
-      vm.prank(sysaddr);
-      (bool ret, bytes memory data) = addr.call{gas: system_call_gas_limit}(inputs[i]);
-      assertEq(ret, true, "system call failed");
-      assertEq(data, makeRecord(sender(i), makeRequest(i)), "unexpected record");
-      assertStorage(excess_slot, inhibitor, "expected inhibitor in excess storage slot");
-      assertStorage(count_slot, 0, "expected request count reset");
-      checkRejected(address(this), makeRequest(1), 1 ether);
-
-      // Enable the queue again for the next input.
-      assertEq(systemCall().length, 0, "expected an empty queue");
-      checkExcess(0);
-    }
-  }
-
-  // testCallersNextToSystemAddress checks that the two addresses next to the
-  // system address are users like any other: the last address, which is the
-  // one after it, and the one before it. An empty call from them returns the
-  // fee and leaves the queue as it is, a call with one byte is a request of
-  // the wrong size, and a request from them is queued under their address.
-  function testCallersNextToSystemAddress() public {
-    address[2] memory callers = [address(type(uint160).max), address(uint160(sysaddr) - 1)];
-    addRequest(address(this), makeRequest(0), 1);
-    for (uint256 i = 0; i < callers.length; i++) {
-      uint256 fee = getCurrentFee();
-      vm.prank(callers[i]);
-      (bool ret, bytes memory data) = addr.call{gas: request_gas}("");
-      assertEq(ret, true, "expected the fee getter to succeed");
-      assertEq(data, abi.encode(fee), "expected the fee");
-      assertStorage(count_slot, 1 + i, "expected the request count as it was");
-      assertStorage(queue_tail_slot, 1 + i, "expected the tail as it was");
-
-      checkRejected(callers[i], hex"01", 0, "expected a call with one byte to fail");
-      assertStorage(excess_slot, 0, "expected the excess as it was");
-
-      addRequest(callers[i], makeRequest(1 + i), fee);
-    }
-  }
-
-  // disableAndEnable disables the queue, which holds the given count of
-  // requests, checks that it takes no requests, and enables it again.
-  function disableAndEnable(uint256 queued) internal {
     // Disable the queue with a system call that carries input data.
     vm.prank(sysaddr);
     (bool ret, bytes memory data) = addr.call{gas: system_call_gas_limit}(hex"01");
     assertEq(ret, true);
-    assertEq(data.length, queued * recordSize(), "system call should drain the queue");
-    assertStorage(excess_slot, inhibitor, "expected inhibitor in excess storage slot");
-    assertStorage(count_slot, 0, "expected request count reset");
+    assertEq(data.length, count * recordSize(), "system call should drain the queue");
+    assertStorage(inhibitor_slot, inhibitor, "expected inhibitor in slot 0");
+    assertStorage(unused_slot, 0, "expected unused slot untouched");
 
     // Check that requesting the current fee fails, with a revert.
     assertTrue(reverts("", 0), "expected fee getter to fail");
@@ -888,36 +682,87 @@ abstract contract PQRegistrationTest is Test {
     vm.prank(sysaddr);
     (ret,) = addr.call{gas: system_call_gas_limit}(hex"01");
     assertEq(ret, true);
-    assertStorage(excess_slot, inhibitor, "expected inhibitor in excess storage slot");
+    assertStorage(inhibitor_slot, inhibitor, "expected inhibitor in slot 0");
 
     // Now re-enable the queue through a system call with no input.
     systemCall();
-    checkExcess(0);
-    assertStorage(count_slot, 0, "expected zero request count after re-enabling queue");
+    assertStorage(inhibitor_slot, 0, "expected inhibitor slot cleared");
+    assertEq(getCurrentFee(), registration_fee, "unexpected fee after re-enabling");
 
-    // Check that adding a request succeeds again with fee 1.
-    addRequest(address(this), makeRequest(2), 1);
+    // Check that adding a request succeeds again with the fixed fee.
+    addRequest(address(this), makeRequest(2), registration_fee);
   }
 
-  // testExcessBelowPreFork checks that the largest word below the pre-fork
-  // value is an excess, for the system call and for a request. The contract
-  // tells the two values that aren't an excess from one with a comparison to
-  // the pre-fork value, and the other tests only reach an excess far below.
-  function testExcessBelowPreFork() public {
-    uint256 excess = pre_fork - 1;
-    vm.store(addr, bytes32(excess_slot), bytes32(excess));
+  // testSystemCallInputs checks that a system call with any input disables
+  // the queue, and still returns the records. The contract only looks at the
+  // size of the input, so the inputs here are the ones a check of its content
+  // or of one size would take otherwise: a zero byte, two bytes, a zero word,
+  // and zeros and a request of the size of a request.
+  function testSystemCallInputs() public {
+    bytes memory req = makeRequest(0);
+    bytes[5] memory inputs = [bytes(hex"00"), hex"0000", new bytes(32), new bytes(req.length), req];
+    for (uint256 i = 0; i < inputs.length; i++) {
+      addRequest(sender(i), makeRequest(i), registration_fee);
 
-    // A request doesn't pay the fixed fee, and the queue isn't disabled: the
-    // contract computes the fee of that excess, which takes more gas than
-    // any call has.
-    uint256 before = gasleft();
-    (bool ret,) = addr.staticcall{gas: 1_000_000}("");
-    assertEq(ret, false, "expected the fee getter to fail");
-    assertGt(before - gasleft(), 900_000, "expected the fee getter to run out of gas");
+      vm.prank(sysaddr);
+      (bool ret, bytes memory data) = addr.call{gas: system_call_gas_limit}(inputs[i]);
+      assertEq(ret, true, "system call failed");
+      assertEq(data, makeRecord(sender(i), makeRequest(i)), "unexpected record");
+      assertStorage(inhibitor_slot, inhibitor, "expected inhibitor in slot 0");
+      assertStorage(unused_slot, 0, "expected unused slot untouched");
+      checkRejected(address(this), makeRequest(1), 1 ether);
 
-    // The system call takes the target off it, and doesn't start from zero.
-    assertEq(systemCall().length, 0);
-    assertStorage(excess_slot, excess - targetPerBlock(), "unexpected excess");
+      // Enable the queue again for the next input.
+      assertEq(systemCall().length, 0, "expected an empty queue");
+      assertStorage(inhibitor_slot, 0, "expected inhibitor slot cleared");
+      assertEq(getCurrentFee(), registration_fee, "unexpected fee");
+    }
+  }
+
+  // testCallersNextToSystemAddress checks that the two addresses next to the
+  // system address are users like any other: the last address, which is the
+  // one after it, and the one before it. An empty call from them returns the
+  // fee and leaves the queue as it is, a call with one byte is a request of
+  // the wrong size, and a request from them is queued under their address.
+  function testCallersNextToSystemAddress() public {
+    address[2] memory callers = [address(type(uint160).max), address(uint160(sysaddr) - 1)];
+    addRequest(address(this), makeRequest(0), registration_fee);
+    for (uint256 i = 0; i < callers.length; i++) {
+      vm.prank(callers[i]);
+      (bool ret, bytes memory data) = addr.call{gas: request_gas}("");
+      assertEq(ret, true, "expected the fee getter to succeed");
+      assertEq(data, abi.encode(registration_fee), "expected the fee");
+      assertStorage(unused_slot, 0, "expected unused slot untouched");
+      assertStorage(queue_tail_slot, 1 + i, "expected the tail as it was");
+
+      checkRejected(callers[i], hex"01", 0, "expected a call with one byte to fail");
+      assertStorage(inhibitor_slot, 0, "expected inhibitor slot unchanged");
+
+      addRequest(callers[i], makeRequest(1 + i), registration_fee);
+    }
+  }
+
+  // testInhibitorValues checks that only the exact INHIBITOR value (2^256 - 1)
+  // disables the queue: every single-bit flip of INHIBITOR leaves the queue
+  // open, and an empty system call resets slot 0 back to zero.
+  function testInhibitorValues() public {
+    vm.store(addr, bytes32(inhibitor_slot), bytes32(inhibitor));
+    assertTrue(reverts("", 0), "expected inhibitor to disable fee getter");
+    checkRejected(address(this), makeRequest(0), 1 ether, "expected inhibitor to disable requests");
+
+    for (uint256 bit = 0; bit < 256; bit++) {
+      uint256 val = inhibitor ^ (uint256(1) << bit);
+      vm.store(addr, bytes32(inhibitor_slot), bytes32(val));
+      assertEq(getCurrentFee(), registration_fee, "only exact INHIBITOR disables the queue");
+    }
+
+    // With slot 0 at INHIBITOR - 1, a request still succeeds and an empty
+    // system call clears slot 0 to zero.
+    vm.store(addr, bytes32(inhibitor_slot), bytes32(inhibitor - 1));
+    addRequest(address(this), makeRequest(0), registration_fee);
+    assertStorage(inhibitor_slot, inhibitor - 1, "a request changed slot 0");
+    assertEq(systemCall(), makeRecord(address(this), makeRequest(0)), "unexpected record");
+    assertStorage(inhibitor_slot, 0, "system call must reset slot 0 to zero");
   }
 
   // --------------------------------------------------------------------------
@@ -925,35 +770,42 @@ abstract contract PQRegistrationTest is Test {
   // --------------------------------------------------------------------------
   //
   // These tests set the storage directly and compare the contract with the
-  // rules that expectedFee and the tests state again.
+  // spec rules.
 
-  // testFuzzFee checks the fee getter from any fee state. It fails only when
-  // the queue is disabled.
-  function testFuzzFee(uint256 excess, uint256 count) public {
-    setFeeState(excess, count);
-    (bool open, uint256 fee) = expectedFee();
-    if (open) {
-      assertEq(getCurrentFee(), fee, "unexpected fee");
-    } else {
+  // testFuzzFee checks the fee getter from any slot 0 and unused slot 1 state.
+  // It fails only when slot 0 holds the inhibitor.
+  function testFuzzFee(uint256 slot0, uint256 slot1) public {
+    if (slot0 % 4 == 0) {
+      slot0 = inhibitor;
+    }
+    vm.store(addr, bytes32(inhibitor_slot), bytes32(slot0));
+    vm.store(addr, bytes32(unused_slot), bytes32(slot1));
+    if (slot0 == inhibitor) {
       assertTrue(reverts("", 0), "expected fee getter to fail");
+    } else {
+      assertEq(getCurrentFee(), registration_fee, "unexpected fee");
     }
   }
 
-  // testFuzzAdd adds a request from any fee state and queue tail, from any
-  // sender and with any value. The request is accepted if the queue isn't
-  // disabled and it pays the fee, and then it adds one to the request count
-  // and to the tail, and nothing else. A rejected request changes nothing.
-  function testFuzzAdd(uint256 excess, uint256 count, uint256 tail, address from, uint256 value, uint256 x) public {
+  // testFuzzAdd adds a request from any inhibitor state, unused slot 1, queue
+  // tail, sender and value. The request is accepted if slot 0 isn't the
+  // inhibitor and value covers registration_fee, and then it writes only the
+  // queue item and tail. A rejected request changes nothing.
+  function testFuzzAdd(uint256 slot0, uint256 slot1, uint256 tail, address from, uint256 value, uint256 x) public {
     // The system address would take the system call path, and the contract
     // can't be the sender because the test sets the sender's balance.
     vm.assume(from != sysaddr && from != addr);
-    setFeeState(excess, count);
+    if (slot0 % 4 == 0) {
+      slot0 = inhibitor;
+    }
     tail = bound(tail, 0, type(uint64).max);
+    vm.store(addr, bytes32(inhibitor_slot), bytes32(slot0));
+    vm.store(addr, bytes32(unused_slot), bytes32(slot1));
     vm.store(addr, bytes32(queue_tail_slot), bytes32(tail));
 
-    (bool open, uint256 fee) = expectedFee();
-    value = bound(value, 0, open ? 2*fee + 1 : 1 ether);
-    bool accepted = open && value >= fee;
+    bool open = slot0 != inhibitor;
+    value = bound(value, 0, open ? 2*registration_fee + 1 : 1 ether);
+    bool accepted = open && value >= registration_fee;
 
     uint256[4] memory header;
     for (uint256 slot = 0; slot < queue_storage_offset; slot++) {
@@ -970,8 +822,8 @@ abstract contract PQRegistrationTest is Test {
       assertEq(addr.balance, 0, "a rejected request paid");
       return;
     }
-    assertStorage(excess_slot, header[excess_slot], "a request changed the excess slot");
-    assertStorage(count_slot, header[count_slot]+1, "unexpected request count");
+    assertStorage(inhibitor_slot, header[inhibitor_slot], "a request changed the inhibitor slot");
+    assertStorage(unused_slot, header[unused_slot], "a request changed the unused slot");
     assertStorage(queue_head_slot, header[queue_head_slot], "unexpected head");
     assertStorage(queue_tail_slot, tail+1, "unexpected tail");
     assertQueued(tail, from, req);
@@ -1011,30 +863,21 @@ abstract contract PQRegistrationTest is Test {
   }
 
   // testFuzzSystemCall runs the system call from any queue head, length and
-  // contents, any fee state, and with or without input. It returns the
-  // records of up to the maximum per block, in order, and moves the head, or
-  // resets the queue when it empties it. It always resets the request count.
-  //
-  // Input stores the inhibitor. With no input, the excess starts from zero if
-  // the slot held the inhibitor or the pre-fork value. Otherwise the request
-  // count is added to it and the target taken off, down to zero.
-  function testFuzzSystemCall(uint256 head, uint256 len, uint256 excess, uint256 count, bytes32 seed, bool withInput) public {
+  // contents, any slot 0 and unused slot 1 values, and with or without input.
+  // It returns the records of up to the maximum per block, in order, and moves
+  // the head, or resets the queue when it empties it. Input stores the
+  // inhibitor in slot 0; empty input stores zero. Slot 1 is left untouched.
+  function testFuzzSystemCall(uint256 head, uint256 len, uint256 slot0, uint256 slot1, bytes32 seed, bool withInput) public {
     // Most queues are short, and some are longer than a block takes.
     head = bound(head, 0, type(uint64).max);
     len = bound(len, 0, len % 8 == 0 ? maxPerBlock() + 40 : 40);
-    // One state in four is before the first system call, and one in eight has
-    // the queue disabled. In the others, most have an excess and a count
-    // around the target, so the excess is seen to grow, decay and reach zero.
-    if (excess % 4 == 0) {
-      excess = pre_fork;
-    } else if (excess % 8 == 1) {
-      excess = inhibitor;
-    } else {
-      excess = bound(excess, 0, excess % 3 == 0 ? type(uint64).max : 2*targetPerBlock());
+    if (slot0 % 4 == 0) {
+      slot0 = inhibitor;
+    } else if (slot0 % 4 == 1) {
+      slot0 = 0;
     }
-    count = bound(count, 0, count % 3 == 0 ? type(uint64).max : 2*targetPerBlock());
-    vm.store(addr, bytes32(excess_slot), bytes32(excess));
-    vm.store(addr, bytes32(count_slot), bytes32(count));
+    vm.store(addr, bytes32(inhibitor_slot), bytes32(slot0));
+    vm.store(addr, bytes32(unused_slot), bytes32(slot1));
     vm.store(addr, bytes32(queue_head_slot), bytes32(head));
     vm.store(addr, bytes32(queue_tail_slot), bytes32(head + len));
 
@@ -1084,68 +927,17 @@ abstract contract PQRegistrationTest is Test {
       assertStorage(queue_head_slot, head + n, "unexpected head");
       assertStorage(queue_tail_slot, head + len, "unexpected tail");
     }
-    if (withInput) {
-      assertStorage(excess_slot, inhibitor, "expected inhibitor in excess storage slot");
-    } else if (excess >= pre_fork) {
-      assertStorage(excess_slot, 0, "expected the excess to start from zero");
-    } else {
-      assertStorage(excess_slot, excess + count > targetPerBlock() ? excess + count - targetPerBlock() : 0, "unexpected excess");
-    }
-    assertStorage(count_slot, 0, "expected request count reset");
+    assertStorage(inhibitor_slot, withInput ? inhibitor : 0, "unexpected inhibitor slot");
+    assertStorage(unused_slot, slot1, "system call changed unused slot 1");
   }
 
   // --------------------------------------------------------------------------
   // helpers ------------------------------------------------------------------
   // --------------------------------------------------------------------------
 
-  // beforeFork puts the contract in the state its constructor leaves it in,
-  // where no system call was made yet.
-  function beforeFork() internal {
-    vm.store(addr, bytes32(excess_slot), bytes32(pre_fork));
-  }
-
-  // setFeeState sets the excess slot and the request count. One state in four
-  // is before the first system call, and one in eight has the queue disabled.
-  // The count can be anything in those, since it doesn't set the fee. In the
-  // others, the excess and the count are small enough to compute the fee.
-  function setFeeState(uint256 excess, uint256 count) internal {
-    if (excess % 4 == 0) {
-      excess = pre_fork;
-      count = bound(count, 0, type(uint64).max);
-    } else if (excess % 8 == 1) {
-      excess = inhibitor;
-      count = bound(count, 0, type(uint64).max);
-    } else {
-      excess = bound(excess, 0, 600);
-      count = bound(count, 0, 2*targetPerBlock() + 40);
-    }
-    vm.store(addr, bytes32(excess_slot), bytes32(excess));
-    vm.store(addr, bytes32(count_slot), bytes32(count));
-  }
-
-  // expectedFee computes, from the fee state in storage, whether the queue
-  // takes requests and the fee of the next one.
-  //
-  // The queue takes no requests while the excess slot holds the inhibitor.
-  // The fee is fixed while it holds the pre-fork value. Otherwise the fee
-  // grows with the excess plus the requests of this block above the target.
-  function expectedFee() internal returns (bool open, uint256 fee) {
-    uint256 excess = load(excess_slot);
-    if (excess == inhibitor) {
-      return (false, 0);
-    }
-    if (excess == pre_fork) {
-      return (true, pre_fork_fee);
-    }
-    uint256 count = load(count_slot);
-    return (true, computeFee(count > targetPerBlock() ? excess + count - targetPerBlock() : excess));
-  }
-
   // addRequest submits a request to the system contract, expects it to succeed
   // and checks what it wrote.
   function addRequest(address from, bytes memory req, uint256 value) internal {
-    // Load the request count and the tail index before adding the request.
-    uint256 count = load(count_slot);
     uint256 tail = load(queue_tail_slot);
 
     // Send request from address.
@@ -1153,8 +945,7 @@ abstract contract PQRegistrationTest is Test {
     assertEq(ret, true, "expected call to succeed");
     assertEq(data.length, 0, "expected no return data");
 
-    // Verify the request count and the queue data were updated correctly.
-    assertStorage(count_slot, count+1, "unexpected request count");
+    // Verify the queue tail and data were updated correctly.
     assertStorage(queue_tail_slot, tail+1, "unexpected tail slot");
 
     assertQueued(tail, from, req);
@@ -1392,13 +1183,6 @@ abstract contract PQRegistrationTest is Test {
     assertEq(ret, true, "system call failed");
     return data;
   }
-
-  // checkExcess verifies that the excess slot has the given excess, and that
-  // the fee getter returns the fee of that excess.
-  function checkExcess(uint256 excess) internal {
-    assertStorage(excess_slot, excess, "unexpected excess requests");
-    assertEq(getCurrentFee(), computeFee(excess), "unexpected fee returned");
-  }
 }
 
 contract PQValidatorRegistrationTest is PQRegistrationTest {
@@ -1412,10 +1196,6 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
 
   function pqDataSize() internal pure override returns (uint256) {
     return 72;
-  }
-
-  function targetPerBlock() internal pure override returns (uint256) {
-    return 512;
   }
 
   function maxPerBlock() internal pure override returns (uint256) {
@@ -1437,7 +1217,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
       for (uint256 k = 0; k < values[i].length; k++) {
         req[signed_size + k] = values[i][k];
       }
-      addRequest(address(this), req, 1);
+      addRequest(address(this), req, registration_fee);
       assertEq(systemCall(), makeRecord(address(this), req), "unexpected record");
     }
   }
@@ -1453,12 +1233,12 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
 
     for (uint256 i = 0; i < 3; i++) {
       bytes memory req = makeRequest(i);
-      addRequest(address(this), req, 1);
+      addRequest(address(this), req, registration_fee);
 
       // The builder request has no data between the leanXMSS key and the proof.
       bytes memory builderReq = bytes.concat(slice(req, 0, signed_size), slice(req, inputSize(), proof_size));
-      vm.deal(address(this), 1);
-      (bool ret,) = builders.call{value: 1, gas: request_gas}(builderReq);
+      vm.deal(address(this), registration_fee);
+      (bool ret,) = builders.call{value: registration_fee, gas: request_gas}(builderReq);
       assertEq(ret, true, "expected the builder request to succeed");
     }
   }
@@ -1475,10 +1255,6 @@ contract PQBuilderRegistrationTest is PQRegistrationTest {
 
   function pqDataSize() internal pure override returns (uint256) {
     return 36;
-  }
-
-  function targetPerBlock() internal pure override returns (uint256) {
-    return 2;
   }
 
   function maxPerBlock() internal pure override returns (uint256) {

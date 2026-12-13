@@ -1,10 +1,7 @@
 ;;; Constructor for the builder PQ material registration request contract.
-
-    ;; Store PRE_FORK in the excess slot. While it is there, requests are queued
-    ;; for the fixed fee. The first system call replaces it with a zero excess.
-    push (1 << 256) - 2  ; [pre_fork]
-    push 0               ; [slot, pre_fork]
-    sstore               ; []
+;;;
+;;; Writes no storage so the inhibitor slot starts at zero and requests can be
+;;; queued as soon as the contract is deployed.
 
     ;; Copy and return the runtime code.
     push len(code)       ; [len]

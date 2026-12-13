@@ -66,9 +66,11 @@ a public key of 36 bytes and a signature of 1894. It verifies a signature at
 any leaf of a key, and both contracts accept a proof of possession at any
 leaf.
 
-The verifier is 674 bytes of the runtime code of each contract, which is 1,287
-bytes for validators and 1,265 for builders. A verification is 103 hashes and
-takes about 18k gas.
+The verifier is 674 bytes of the runtime code of each contract, which is 1,089
+bytes for validators and 1,071 for builders. A verification is 103 hashes and
+takes about 18k gas. Both contracts charge a fixed fee of 0.0005 ETH per
+request, use storage slot 0 solely as the inhibitor flag, and leave slot 1
+unused so the queue starts at slot 2.
 
 The tests run the verifier through four wrappers in `src/common/`, as
 `fake_expo_test.eas` does for the fake exponential:

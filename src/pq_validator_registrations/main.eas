@@ -18,14 +18,12 @@
 ;;; reverts unless it is valid. The proof is neither stored nor logged.
 ;;;
 ;;; The queue follows the EIP-7251 consolidation request contract, with one
-;;; more storage slot per item. The fee and the system call follow the EIP-8282
-;;; builder exit contract (builder_exits/main.eas), with one difference:
-;;; requests can be queued before the fork that starts the system call. The
-;;; constructor stores PRE_FORK in the excess slot, and while it is there a
-;;; request pays the fixed PRE_FORK_FEE. The first system call replaces it with
-;;; a zero excess, and from then on requests pay the dynamic fee. As in
-;;; EIP-8282, a system call with non-empty calldata disables the queue by
-;;; storing INHIBITOR in the excess slot.
+;;; more storage slot per item. There is no fee controller: every request pays
+;;; the fixed FEE, before and after the fork that starts the system call.
+;;; Storage slot 1 is unused so the queue starts at the same slot as in the
+;;; other request contracts. As in EIP-8282, a system call with non-empty
+;;; calldata disables the queue by storing INHIBITOR in slot 0, and a system
+;;; call with empty calldata stores zero to enable it.
 
 #pragma target "prague"
 
@@ -35,29 +33,18 @@
 
 #define SYSTEM_ADDR = .address(0xfffffffffffffffffffffffffffffffffffffffe)
 
-#define SLOT_EXCESS = 0
-#define SLOT_COUNT = 1
-
+#define SLOT_INHIBITOR = 0
+;; Slot 1 is unused so the queue starts at the same slot as in the other
+;; request contracts.
 #define QUEUE_HEAD = 2
 #define QUEUE_TAIL = 3
 #define QUEUE_OFFSET = 4
 
-;;; SLOT_EXCESS holds one of these two values when it isn't an excess. They are
-;;; the two largest words, so the system call tells them from an excess with a
-;;; single comparison.
 #define INHIBITOR = (1 << 256) - 1 ; the queue is disabled, requests revert
-#define PRE_FORK = (1 << 256) - 2  ; no system call yet, requests pay PRE_FORK_FEE
 
-#define PRE_FORK_FEE = 500000000000000 ; 0.0005 ETH
-#define MIN_FEE = 1
+#define FEE = 500000000000000 ; 0.0005 ETH
 
-;;; The fee rises with the requests added above TARGET_PER_BLOCK, and the system
-;;; call dequeues up to MAX_PER_BLOCK. The target must stay below the maximum.
-;;; More requests than the maximum can fit in a block, so the fee is what keeps
-;;; the queue from growing.
-#define TARGET_PER_BLOCK = 512
 #define MAX_PER_BLOCK = 1024
-#define FEE_UPDATE_FRACTION = 17
 
 #define INPUT_SIZE = 120   ; the size of (pubkey ++ pq_data)
 #define RECORD_SIZE = 140  ; the size of (address ++ pubkey ++ pq_data)
@@ -83,55 +70,16 @@
 ;;; USER SUBROUTINE ------------------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 
-    ;; Load the excess.
-    push SLOT_EXCESS       ; [excess_slot]
-    sload                  ; [excess]
-
     ;; Revert while the queue is disabled.
-    dup1                   ; [excess, excess]
-    push INHIBITOR         ; [inhibitor, excess, excess]
-    eq                     ; [inhibitor == excess, excess]
-    jumpi @revert          ; [excess]
+    push SLOT_INHIBITOR    ; [inhibitor_slot]
+    sload                  ; [inhibitor]
+    push INHIBITOR         ; [INHIBITOR, inhibitor]
+    eq                     ; [INHIBITOR == inhibitor]
+    jumpi @revert          ; []
 
-    ;; Before the first system call, the fee is fixed.
-    dup1                   ; [excess, excess]
-    push PRE_FORK          ; [pre_fork, excess, excess]
-    eq                     ; [pre_fork == excess, excess]
-    jumpi @pre_fork_fee    ; [excess]
+    ;; Fixed fee for every request.
+    push FEE               ; [req_fee]
 
-    ;; Include the requests already added in this block: if the block count
-    ;; exceeds TARGET_PER_BLOCK, add the difference to the excess.
-    push SLOT_COUNT        ; [count_slot, excess]
-    sload                  ; [count, excess]
-    push TARGET_PER_BLOCK  ; [target, count, excess]
-    dup2                   ; [count, target, count, excess]
-    gt                     ; [count > target, count, excess]
-    jumpi @bump_excess     ; [count, excess]
-
-    pop                    ; [excess]
-    jump @compute_user_fee ; [excess]
-
-bump_excess:               ; [count, excess]
-    push TARGET_PER_BLOCK  ; [target, count, excess]
-    swap1                  ; [count, target, excess]
-    sub                    ; [count-target, excess]
-    add                    ; [excess+count-target]
-
-compute_user_fee:          ; [excess]
-    ;; Compute the fee using the fake exponential.
-    push FEE_UPDATE_FRACTION ; [update_fraction, excess]
-    swap1                  ; [excess, update_fraction]
-    push MIN_FEE           ; [min_fee, excess, update_fraction]
-
-#include "../common/fake_expo.eas"
-
-    jump @check_input      ; [req_fee]
-
-pre_fork_fee:              ; [excess]
-    pop                    ; []
-    push PRE_FORK_FEE      ; [req_fee]
-
-check_input:               ; [req_fee]
     ;; If calldatasize matches the expected request size, add the request.
     calldatasize           ; [calldatasize, req_fee]
     push REQUEST_SIZE      ; [REQUEST_SIZE, calldatasize, req_fee]
@@ -175,16 +123,8 @@ handle_input:
     %ProofMessage          ; [msg_lo, msg_hi]
     %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE, @revert) ; []
 
-    ;; The request pays the fee and its proof is valid, so increment the
-    ;; request count.
-    push SLOT_COUNT        ; [count_slot]
-    sload                  ; [count]
-    push 1                 ; [1, count]
-    add                    ; [count+1]
-    push SLOT_COUNT        ; [count_slot, count+1]
-    sstore                 ; []
-
-    ;; Compute the base storage slot of the new queue item.
+    ;; The request pays the fee and its proof is valid. Compute the base
+    ;; storage slot of the new queue item.
     push QUEUE_TAIL        ; [tail_idx_slot]
     sload                  ; [tail_idx]
     dup1                   ; [tail_idx, tail_idx]
@@ -273,7 +213,7 @@ handle_input:
 ;;;  +------+--------+---------+
 ;;;     20      48        72
 ;;;
-;;; Then update the excess and reset the request count.
+;;; Then update the inhibitor slot.
 
 read_requests:
     ;; count = tail - head
@@ -388,7 +328,7 @@ update_head:               ; [i, count, head_idx, tail_idx]
     swap1                  ; [new_head_idx, count]
     push QUEUE_HEAD        ; [head_idx_slot, new_head_idx, count]
     sstore                 ; [count]
-    jump @update_excess    ; [count]
+    jump @update_inhibitor ; [count]
 
 reset_queue:
     swap1                  ; [new_head_idx, count]
@@ -400,61 +340,20 @@ reset_queue:
     push QUEUE_TAIL        ; [tail_slot, 0, count]
     sstore                 ; [count]
 
-update_excess:
+update_inhibitor:
     ;; If the system call receives any input, disable the queue by storing
-    ;; INHIBITOR into the excess slot.
+    ;; INHIBITOR into the inhibitor slot; otherwise store zero to enable it.
     calldatasize           ; [calldatasize, count]
     jumpi @set_inhibitor   ; [count]
 
-    ;; Load the current excess and the count of requests added in this block.
-    push SLOT_EXCESS       ; [excess_slot, count]
-    sload                  ; [excess, count]
-    push SLOT_COUNT        ; [count_slot, excess, count]
-    sload                  ; [added_count, excess, count]
-
-    ;; If the excess slot holds PRE_FORK or INHIBITOR, start from a zero excess.
-    ;; This is the first system call, or the one that re-enables the queue. The
-    ;; requests counted before the first system call paid the fixed fee, so
-    ;; they don't add to the excess.
-    dup2                   ; [excess, added_count, excess, count]
-    push PRE_FORK          ; [pre_fork, excess, added_count, excess, count]
-    gt                     ; [pre_fork > excess, added_count, excess, count]
-    iszero                 ; [excess >= pre_fork, added_count, excess, count]
-    jumpi @zero_excess     ; [added_count, excess, count]
-
-    ;; If the sum of the previous excess and the requests added in this block
-    ;; is greater than the target, the new excess is that sum minus the target.
-    push TARGET_PER_BLOCK  ; [target, added_count, excess, count]
-    dup3                   ; [excess, target, added_count, excess, count]
-    dup3                   ; [added_count, excess, target, added_count, excess, count]
-    add                    ; [added_count+excess, target, added_count, excess, count]
-    gt                     ; [added_count+excess > target, added_count, excess, count]
-    jumpi @compute_excess  ; [added_count, excess, count]
-
-    ;; Zero out excess.
-zero_excess:               ; [added_count, excess, count]
-    pop                    ; [excess, count]
-    pop                    ; [count]
     push 0                 ; [0, count]
-    jump @store_excess     ; [0, count]
-
-compute_excess:            ; [added_count, excess, count]
-    add                    ; [added_count+excess, count]
-    push TARGET_PER_BLOCK  ; [target, added_count+excess, count]
-    swap1                  ; [added_count+excess, target, count]
-    sub                    ; [new_excess, count]
-    jump @store_excess     ; [new_excess, count]
+    jump @store_inhibitor  ; [0, count]
 
 set_inhibitor:             ; [count]
-    push INHIBITOR         ; [new_excess, count]
+    push INHIBITOR         ; [inhibitor, count]
 
-store_excess:              ; [new_excess, count]
-    push SLOT_EXCESS       ; [excess_slot, new_excess, count]
-    sstore                 ; [count]
-
-    ;; Reset the request count.
-    push 0                 ; [0, count]
-    push SLOT_COUNT        ; [count_slot, 0, count]
+store_inhibitor:           ; [inhibitor, count]
+    push SLOT_INHIBITOR    ; [inhibitor_slot, inhibitor, count]
     sstore                 ; [count]
 
     ;; Return count * RECORD_SIZE bytes.

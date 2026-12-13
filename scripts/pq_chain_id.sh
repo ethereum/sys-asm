@@ -71,10 +71,11 @@ cat > "$tmp/genesis.json" <<EOF
 }
 EOF
 
-# run sends the request of an entry of otherChain to a contract, with a fee of
-# 1 wei. The storage is empty, which is the state after the first system call.
-# It prints "registered" if the request is in the queue, "reverted" if the
-# call reverted and wrote nothing, and the output of evm otherwise.
+# run sends the request of an entry of otherChain to a contract, with the fixed
+# registration fee (0.0005 ETH). The storage is empty, so the inhibitor slot is
+# zero and requests are accepted. It prints "registered" if the request is in
+# the queue, "reverted" if the call reverted and wrote nothing, and the output
+# of evm otherwise.
 run() {
   local role=$1 entry=$2 data='.blsPubkey + .xmssPubkey[2:] + .signature[2:]'
   if [ "$role" = validator ]; then
@@ -86,7 +87,7 @@ run() {
   # failed.
   "$EVM" run --prestate "$tmp/genesis.json" \
     --codefile "bytecode/pq_${role}_registrations/main.hex" \
-    --inputfile "$tmp/request.hex" --value 1 --sender "$sender" \
+    --inputfile "$tmp/request.hex" --value 500000000000000 --sender "$sender" \
     --gas 10000000 --dump > "$tmp/out" 2> "$tmp/log" || true
   grep "error:" "$tmp/out" > "$tmp/error" || true
   grep -v "error:" "$tmp/out" > "$tmp/dump.json" || true
