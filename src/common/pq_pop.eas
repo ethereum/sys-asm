@@ -11,8 +11,9 @@
 ;;; bytes: root (20) ++ P (20)), and carries proof = BE_32(e) (4 bytes) ++
 ;;; signature (2260 bytes) starting at proof_offset.
 
-;;; Placeholder until the canonical verifier deployment address is fixed.
-#define VERIFIER = .address(0x848300000000000000000000000000000000ffff)
+;;; EIP-7997 CREATE2 deployment address for vendor/lean-xmss/leanxmss_initcode.hex
+;;; with placeholder salt 42 (see scripts/pq_verifier_addr.sh).
+#define VERIFIER = .address(0x8bb88bb2150a99dac04f1de58fea34954db4c42f)
 
 #define POP_DOMAIN = .keccak256("leanXMSS registration proof of possession v1")
 #define VERIFY_SELECTOR = .selector("verify(bytes32,bytes32,uint32,bytes32,bytes32,bytes)")

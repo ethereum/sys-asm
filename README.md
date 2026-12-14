@@ -62,9 +62,19 @@ The EIP-8483 contracts, `pq_validator_registrations` (517 bytes runtime) and
 index and a 2,260-byte leanXMSS signature with every request as a proof of
 possession of the 40-byte leanXMSS public key it registers. They verify the
 proof via `STATICCALL` to the standalone leanXMSS verifier maintained in
-[ethereum/lean-xmss][lean-xmss] (see `src/common/pq_pop.eas`). Both contracts
-charge a fixed fee of 0.0005 ETH per request, use storage slot 0 solely as the
-inhibitor flag, and leave slot 1 unused so the queue starts at slot 2.
+[ethereum/lean-xmss][lean-xmss] (see `src/common/pq_pop.eas`). The verifier's
+runtime and initcode bytecodes are vendored verbatim under `vendor/lean-xmss/`
+with the source commit in `vendor/lean-xmss/COMMIT`. Both contracts charge a
+fixed fee of 0.0005 ETH per request, use storage slot 0 solely as the inhibitor
+flag, and leave slot 1 unused so the queue starts at slot 2.
+
+To compute or check the verifier's EIP-7997 `CREATE2` address (currently using
+placeholder salt `42`), run:
+
+```console
+$ ./scripts/pq_verifier_addr.sh
+$ ./scripts/pq_verifier_addr.sh --check
+```
 
 A proof signs the chain id as a 32-byte word, and forge doesn't take a chain id
 that doesn't fit in 8 bytes. `scripts/pq_chain_id.sh` runs both contracts on a

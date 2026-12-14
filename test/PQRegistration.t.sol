@@ -12,8 +12,11 @@ uint256 constant unused_slot = 1;
 uint256 constant inhibitor = type(uint256).max;
 uint256 constant registration_fee = 0.0005 ether;
 
-// Placeholder address for the standalone leanXMSS verifier (see src/common/pq_pop.eas).
-address constant verifier_addr = 0x848300000000000000000000000000000000fFfF;
+// EIP-7997 CREATE2 address for vendor/lean-xmss/leanxmss_initcode.hex with
+// placeholder salt 42 (see scripts/pq_verifier_addr.sh).
+address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+bytes32 constant verifier_salt = bytes32(uint256(42));
+address constant verifier_addr = 0x8bB88bB2150a99dAc04F1de58fEA34954DB4C42f;
 
 uint256 constant pubkey_size = 48;
 uint256 constant xmss_pubkey_size = 40; // root (20) ++ P (20)
@@ -458,12 +461,14 @@ abstract contract PQRegistrationTest is Test {
     checkRejected(address(this), req, registration_fee, "inhibited queue");
   }
 
-  // testRealVerifierSmoke etches the pinned 761-byte leanXMSS runtime bytecode
-  // from ethereum/lean-xmss at verifier_addr and runs a real signed proof at
-  // leaf 0xa5c37e19 end to end, plus negative checks on mutated fields and
-  // wrong chain id.
+  // testRealVerifierSmoke deploys vendor/lean-xmss/leanxmss_initcode.hex
+  // through the EIP-7997 CREATE2 factory (bytecode/factory/main.hex) with
+  // placeholder salt 42, verifies it lands at verifier_addr with runtime equal
+  // to vendor/lean-xmss/leanxmss.hex, and runs a real signed proof at leaf
+  // 0xa5c37e19 end to end, plus negative checks on mutated fields and wrong
+  // chain id.
   function testRealVerifierSmoke() public {
-    etchRealVerifier();
+    deployRealVerifier();
     vm.chainId(31337);
 
     bytes memory req = smokeRequest();
@@ -1062,12 +1067,23 @@ abstract contract PQRegistrationTest is Test {
   // real leanXMSS verifier smoke fixture (ethereum/lean-xmss PR #31) ---------
   // --------------------------------------------------------------------------
 
-  // etchRealVerifier installs the 761-byte standalone leanXMSS verifier runtime
-  // from ethereum/lean-xmss (evm/bytecode/leanxmss.hex) at verifier_addr.
-  function etchRealVerifier() internal {
-    bytes memory code = hex"346102f5573660e4116102f5575f3560e01c6334e1d19d186102f5576004358060a01b6024358060a01b9091176044358060201c9091176084358060401b90911760a43560c018176102f55760c4358060401c6102f5578060e40136106102f5576108d4186102ed578160a01b1760705260e4355f52816014529160285272126c65616e584d53533a68333277345431363060601b603c5260643560505290607c5f208060601c7333333333333333333333333333333333333333338160021c81169116018060041c01730f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f1673010101010101010101010101010101010101010102600c1a60a0186102ed578160101c83178260f01b815f5280600260b01b176020528160505280600160b01b176070528160a0528060c05261011052620100001760f0525f5f5b828160021c1a8060011c8116918360f801358360401661018b578260801661017f57826040166101725760ca528060c553603e60a0205b607a5280607553603e6050205b602a5280602553603e5f205b8461011a01526001018361010c0135836010166101d857826020166101cc57826010166101bf5760ca528060c553603e60a0205b607a5280607553603e6050205b602a5280602553603e5f205b8461012e0152600101836101200135836004166102255782600816610219578260041661020c5760ca528060c553603e60a0205b607a5280607553603e6050205b602a5280602553603e5f205b84610142015260010183610134013583600116610272578260021661026657826001166102595760ca528060c553603e60a0205b607a5280607553603e6050205b602a5280602553603e5f205b84610156015260010191505090605001908060501861013b5750505061066a60f0209162020000175f5260015b8160011c8060b01b8260d01b17602052916001166014029283602a185291603e1882601402610724016014913760525f20916001018060211861029f5750506004351860601c155f5260205ff35b5f5f5260205ff35b5f5ffd";
-    assertEq(keccak256(code), leanxmss_runtime_codehash, "unexpected leanxmss bytecode hash");
-    vm.etch(verifier_addr, code);
+  // deployRealVerifier deploys vendor/lean-xmss/leanxmss_initcode.hex via the
+  // EIP-7997 CREATE2 factory (bytecode/factory/main.hex) with verifier_salt
+  // and verifies the deployed address and runtime match verifier_addr and
+  // vendor/lean-xmss/leanxmss.hex.
+  function deployRealVerifier() internal {
+    vm.etch(verifier_addr, "");
+    vm.etch(eip7997_factory, readHex("bytecode/factory/main.hex"));
+
+    bytes memory initcode = readHex("vendor/lean-xmss/leanxmss_initcode.hex");
+    bytes memory expectedRuntime = readHex("vendor/lean-xmss/leanxmss.hex");
+    assertEq(keccak256(expectedRuntime), leanxmss_runtime_codehash, "unexpected leanxmss bytecode hash");
+
+    (bool ok, bytes memory ret) = eip7997_factory.call(bytes.concat(verifier_salt, initcode));
+    assertTrue(ok, "EIP-7997 deployment failed");
+    assertEq(ret.length, 20, "expected 20-byte deployed address");
+    assertEq(address(bytes20(ret)), verifier_addr, "unexpected EIP-7997 verifier address");
+    assertEq(verifier_addr.code, expectedRuntime, "deployed runtime mismatch");
   }
 
   // smokeRequest returns a real leanXMSS proof-of-possession request signed
@@ -1107,7 +1123,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
   // of pq_data: a request registers under the real verifier with those bytes at
   // zero, at 0xff and at other values, and the record carries the exact bytes.
   function testUnsignedData() public {
-    etchRealVerifier();
+    deployRealVerifier();
     vm.chainId(31337);
 
     bytes[3] memory values = [
@@ -1129,7 +1145,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
   // testProofForBothContracts checks that one real leanXMSS proof registers a
   // key in both the validator and builder contracts.
   function testProofForBothContracts() public {
-    etchRealVerifier();
+    deployRealVerifier();
     vm.chainId(31337);
 
     address builders = 0x000000000000000000000000000000000000CcCc;

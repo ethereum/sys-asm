@@ -1,0 +1,43 @@
+name: lean-xmss
+
+on:
+  workflow_dispatch:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: nightly
+
+      - name: Verify vendored lean-xmss bytecode matches COMMIT
+        run: |
+          set -euo pipefail
+          commit=$(tr -d ' \t\r\n' < vendor/lean-xmss/COMMIT)
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::vendor/lean-xmss/COMMIT must contain a full 40-char commit SHA (got: $commit)"
+            exit 1
+          fi
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          for file in leanxmss.hex leanxmss_initcode.hex; do
+            url="https://raw.githubusercontent.com/ethereum/lean-xmss/${commit}/evm/bytecode/${file}"
+            curl -fsSL "$url" -o "$tmp/$file"
+            if ! cmp -s "vendor/lean-xmss/$file" "$tmp/$file"; then
+              echo "::error::vendor/lean-xmss/$file does not match ethereum/lean-xmss@${commit} ($url)"
+              exit 1
+            fi
+          done
+          echo "ok: vendored bytecodes match ethereum/lean-xmss@${commit}"
+
+      - name: Verify EIP-7997 verifier address
+        run: |
+          ./scripts/pq_verifier_addr.sh --check
