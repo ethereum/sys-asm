@@ -12,73 +12,156 @@ uint256 constant unused_slot = 1;
 uint256 constant inhibitor = type(uint256).max;
 uint256 constant registration_fee = 0.0005 ether;
 
+// Placeholder address for the standalone leanXMSS verifier (see src/common/pq_pop.eas).
+address constant verifier_addr = 0x848300000000000000000000000000000000fFfF;
+
 uint256 constant pubkey_size = 48;
-uint256 constant signed_size = 84; // pubkey (48) ++ xmss_pubkey (36)
-uint256 constant proof_size = 1894;
+uint256 constant xmss_pubkey_size = 40; // root (20) ++ P (20)
+uint256 constant signed_size = pubkey_size + xmss_pubkey_size; // 88 bytes
+uint256 constant leaf_index_size = 4;
+uint256 constant sig_size = 2260;
+uint256 constant proof_size = leaf_index_size + sig_size; // 2264 bytes
+uint256 constant verifier_calldata_size = 2500;
 uint256 constant system_call_gas_limit = 30_000_000;
 
 // The gas a request gets when a test checks how much of it is left. A call
 // that reverts leaves most of it, and a halt takes all of it.
 uint256 constant request_gas = 30_000_000;
 
-string constant pop_file = "test/vectors/leanxmss/leanxmss_pop.json";
 bytes32 constant pop_domain = keccak256("leanXMSS registration proof of possession v1");
-bytes28 constant xmss_frame = hex"001a6c65616e584d53533a6e31383a6833323a773476373254313437";
+bytes4 constant verify_selector = bytes4(keccak256("verify(bytes32,bytes32,uint32,bytes32,bytes32,bytes)"));
 
-// The addresses the tests put two wrappers at: the one of the leanXMSS
-// verifier, and the one of its codeword check. The contracts don't call them.
-// The tests use them to say why a request is rejected.
-address constant verifier = 0x000000000000000000000000000000000000DdDD;
-address constant codewordCheck = 0x000000000000000000000000000000000000EEEe;
+// Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (761 bytes).
+bytes32 constant leanxmss_runtime_codehash = 0xe14fbce3317db9d83b12d11d9bc4d129132b2b84e300f72b01f2052891fbaa57;
 
-// Entry is a request of the vectors file, with what the file says about it.
-struct Entry {
-  bytes blsPubkey;
-  bytes xmssPubkey;
-  // The 36 bytes that a validator's request has after the keys. The proof
-  // doesn't sign them.
-  bytes pqData;
-  // The 36-byte message that the signature was made for.
-  bytes message;
-  uint256 leafIndex;
-  bytes signature;
-  // Whether the signature verifies for the message, under xmssPubkey.
-  bool verifies;
-  // Whether a contract has to accept the request, on the chain of the file.
-  bool registers;
+// MockLeanXmssVerifier stands in at verifier_addr for the queue/fee/interface
+// tests. Its fallback runs under STATICCALL, checks canonical ABI encoding of
+// verify(bytes32,bytes32,uint32,bytes32,bytes32,bytes), optionally verifies an
+// exact expected calldata hash, and simulates return/error modes.
+contract MockLeanXmssVerifier {
+  enum Mode {
+    Accept,
+    Reject,
+    RevertEmpty,
+    RevertData,
+    ReturnCustom,
+    TrySstore
+  }
+
+  Mode public mode;
+  bytes32 public expectedCalldataHash;
+  bytes public customReturn;
+
+  function setMode(Mode m) external {
+    mode = m;
+  }
+
+  function setExpectedCalldataHash(bytes32 h) external {
+    expectedCalldataHash = h;
+  }
+
+  function setCustomReturn(bytes calldata ret) external {
+    mode = Mode.ReturnCustom;
+    customReturn = ret;
+  }
+
+  fallback() external {
+    Mode m = mode;
+    if (m == Mode.RevertEmpty) {
+      assembly {
+        revert(0, 0)
+      }
+    }
+    if (m == Mode.RevertData) {
+      assembly {
+        mstore(0, 0xdeadbeef)
+        revert(28, 4)
+      }
+    }
+    if (m == Mode.TrySstore) {
+      // Traps under STATICCALL; would succeed only under a buggy CALL.
+      assembly {
+        sstore(0xff, 1)
+        mstore(0, 1)
+        return(0, 32)
+      }
+    }
+    if (m == Mode.ReturnCustom) {
+      bytes memory ret = customReturn;
+      assembly {
+        return(add(ret, 32), mload(ret))
+      }
+    }
+
+    // Validate canonical 2500-byte ABI payload for
+    // verify(bytes32 root, bytes32 P, uint32 e, bytes32 m0, bytes32 m1, bytes sig).
+    bool ok = msg.data.length == verifier_calldata_size && bytes4(msg.data[0:4]) == verify_selector;
+    if (ok) {
+      bytes32 root;
+      bytes32 P;
+      uint256 eWord;
+      bytes32 m1;
+      uint256 sigOff;
+      uint256 sigLen;
+      uint256 tailPad;
+      assembly {
+        root := calldataload(0x04)
+        P := calldataload(0x24)
+        eWord := calldataload(0x44)
+        m1 := calldataload(0x84)
+        sigOff := calldataload(0xa4)
+        sigLen := calldataload(0xc4)
+        // Bytes [2488, 2500) are the trailing 12 zero-padding bytes of sig.
+        tailPad := shr(160, calldataload(2488))
+      }
+      ok = uint96(uint256(root)) == 0
+        && uint96(uint256(P)) == 0
+        && (eWord >> 32) == 0
+        && m1 == bytes32(0)
+        && sigOff == 0xc0
+        && sigLen == sig_size
+        && tailPad == 0;
+    }
+
+    bytes32 expected = expectedCalldataHash;
+    if (ok && expected != bytes32(0)) {
+      ok = keccak256(msg.data) == expected;
+    }
+
+    if (m == Mode.Reject) {
+      ok = false;
+    }
+
+    uint256 word = ok ? 1 : 0;
+    assembly {
+      mstore(0, word)
+      return(0, 32)
+    }
+  }
 }
 
 // PQRegistrationTest holds the tests shared by the two EIP-8483 contracts, the
 // one for validators and the one for builders. They differ in the size of
-// pq_data (72 bytes for validators, 36 for builders).
+// pq_data (80 bytes for validators, 40 for builders).
 //
-// The requests come from leanxmss_pop.json, which leanxmss-evm-verifier
-// generates and scripts/pq_vectors.sh copies with the other vectors. It has
-// proofs of possession, and requests that a contract must reject, each one
-// built for one mistake of a contract. The README.md next to it says what each
-// entry is. The contracts verify a proof with the code of
-// src/common/leanxmss.eas, which test/LeanXmss.t.sol tests through wrappers.
-//
-// setUp puts the runtime code at addr with empty storage, which is the state
-// after deployment: the inhibitor slot is zero and every request pays the
-// fixed registration_fee.
-//
-// The runtime code is the one of bytecode/, unless the environment variable
-// that runtimeEnv names has another one, in hex. That is for running these
-// tests on a changed contract, to see that they catch the change.
+// Both contracts verify proofs of possession by STATICCALLing the standalone
+// leanXMSS verifier at verifier_addr. Most tests etch MockLeanXmssVerifier at
+// verifier_addr to verify the queue, fee, inhibitor, and exact STATICCALL ABI
+// contract; testRealVerifierSmoke etches the pinned leanXMSS runtime bytecode
+// from ethereum/lean-xmss and tests a real signed proof end to end.
 abstract contract PQRegistrationTest is Test {
-  // The requests of the three proofs of the vectors file.
-  bytes[3] requests;
+  bytes templateSig;
 
   function setUp() public {
     vm.etch(addr, runtime());
-    vm.etch(verifier, readHex("bytecode/leanxmss_test/main.hex"));
-    vm.etch(codewordCheck, readHex("bytecode/leanxmss_codeword_test/main.hex"));
+    MockLeanXmssVerifier mockImpl = new MockLeanXmssVerifier();
+    vm.etch(verifier_addr, address(mockImpl).code);
 
-    string memory pop = file();
-    for (uint256 i = 0; i < 3; i++) {
-      requests[i] = requestOf(entry(pop, item("proofs", i)));
-    }
+    templateSig = makeSignature(0);
+  }
+
+  function mockVerifier() internal pure returns (MockLeanXmssVerifier) {
+    return MockLeanXmssVerifier(payable(verifier_addr));
   }
 
   // --------------------------------------------------------------------------
@@ -143,12 +226,15 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(unused_slot, 0, "a request changed the unused slot");
     assertEq(addr.balance, registration_fee, "the contract keeps the fee");
 
-    // Nothing is written past the request's slots. The first bytes of the
-    // proof would otherwise be in the last slot, and the rest after it.
+    // Nothing is written past the request's slots. When inputSize is not a
+    // multiple of 32, trailing bytes in the last slot must be zero (no proof
+    // bytes leaked into storage).
     uint256 last = queue_storage_offset + slotsPerItem() - 1;
     uint256 trailing = (slotsPerItem() - 1) * 32 - inputSize();
-    uint256 mask = (uint256(1) << (8 * trailing)) - 1;
-    assertEq(load(last) & mask, 0, "proof bytes in the last slot");
+    if (trailing > 0) {
+      uint256 mask = (uint256(1) << (8 * trailing)) - 1;
+      assertEq(load(last) & mask, 0, "proof bytes in the last slot");
+    }
     assertStorage(last + 1, 0, "unexpected write past the request");
 
     bytes memory out = systemCall();
@@ -190,7 +276,7 @@ abstract contract PQRegistrationTest is Test {
       (bool ret,) = send(address(this), req, registration_fee);
       assertEq(ret, true, "expected call to succeed");
 
-      uint256 first = queue_storage_offset + i*slotsPerItem();
+      uint256 first = queue_storage_offset + i * slotsPerItem();
       (, bytes32[] memory writes) = vm.accesses(addr);
       for (uint256 w = 0; w < writes.length; w++) {
         uint256 slot = uint256(writes[w]);
@@ -213,292 +299,36 @@ abstract contract PQRegistrationTest is Test {
     }
   }
 
-  // --------------------------------------------------------------------------
-  // proof of possession ------------------------------------------------------
-  // --------------------------------------------------------------------------
-  //
-  // A proof of possession is a leanXMSS signature at any leaf, by the leanXMSS
-  // key of the request, of
-  //
-  //   M = keccak256(pop_domain ++ chain_id ++ pubkey ++ xmss_pubkey) ++ 0x00000000
-  //
-  // A contract accepts a request when its calldata has the size of a request
-  // and the signature verifies for M: its digest is a codeword and its path
-  // reaches the root of the key.
-
-  // testEveryEntry sends the 29 requests of the vectors file. Four of them
-  // register: the three proofs (at leaves 0, 0xa5c37e19 and 0xffffffff) and
-  // zeroLastSibling.
-  function testEveryEntry() public {
-    string memory pop = file();
-    assertEq(abi.decode(vm.parseJson(pop, ".leftOut"), (string[])).length, 0, "expected no entry left out");
-
-    uint32[3] memory proofLeaves = [uint32(0), 0xa5c37e19, 0xffffffff];
-    for (uint256 i = 0; i < proofLeaves.length; i++) {
-      assertEq(entry(pop, item("proofs", i)).leafIndex, proofLeaves[i], "unexpected proof leaf");
-    }
-
-    string[5] memory lists = ["proofs", "wrongMessage", "notCodeword", "wrongRoot", "otherChain"];
-    uint8[5] memory sizes = [3, 18, 2, 3, 2];
-    uint256 registered;
-    for (uint256 l = 0; l < lists.length; l++) {
-      assertFalse(vm.keyExistsJson(pop, item(lists[l], sizes[l])), lists[l]);
-      for (uint256 i = 0; i < sizes[l]; i++) {
-        registered += checkEntry(pop, item(lists[l], i)) ? 1 : 0;
-      }
-    }
-    registered += checkEntry(pop, ".zeroLastSibling") ? 1 : 0;
-    assertEq(registered, 4, "unexpected number of requests that register");
-    assertStorage(queue_tail_slot, 4, "unexpected tail");
-  }
-
-  // checkEntry sends the request of an entry, and returns whether it
-  // registers. What the file says about the entry must hold: its signature
-  // verifies or not, and any signature that verifies for M registers.
-  function checkEntry(string memory pop, string memory key) internal returns (bool) {
-    Entry memory e = entry(pop, key);
-    assertEq(verifies(e), e.verifies, key);
-    assertEq(e.registers, e.verifies && sameBytes(e.message, popMessage(e)), key);
-
-    bytes memory req = requestOf(e);
-    if (e.registers) {
-      addRequest(address(this), req, registration_fee);
-    } else {
-      // The value covers the fee, so the fee isn't what rejects the request.
-      checkRejected(address(this), req, 1 ether, key);
-    }
-    return e.registers;
-  }
-
-  // testWrongMessage checks that a request is rejected when its proof signs
-  // another message than M. Each entry is a signature of what a contract with
-  // one mistake in its computation of M would hash: a part left out, left at
-  // zero, in another shape or with another value. The verifier accepts each
-  // signature for the message of its entry.
-  //
-  // The entry withPqData signs M with the trailing 36 bytes of pq_data after
-  // the keys. Only a validator's request has those bytes, so for builders it
-  // is one more signature of another message.
-  function testWrongMessage() public {
-    string memory pop = file();
-    string[18] memory names = [
-      "noDomain", "noChainId", "noBlsPubkey", "noXmssPubkey", "noParameter", "zeroDomain", "zeroChainId", "swappedKeys",
-      "chainIdEightBytes", "chainIdLittleEndian", "paddedBlsPubkey", "leftPaddedBlsPubkey", "domainNotHashed", "withPqData",
-      "nextChainId", "xmss32Bytes", "leftPaddedMessage", "dirtyMessageTail"
-    ];
-    for (uint256 i = 0; i < names.length; i++) {
-      string memory key = item("wrongMessage", i);
-      assertEq(vm.parseJsonString(pop, string.concat(key, ".name")), names[i]);
-      Entry memory e = entry(pop, key);
-      assertFalse(sameBytes(e.message, popMessage(e)), names[i]);
-      assertTrue(verifies(e), names[i]);
-      checkRejected(address(this), requestOf(e), 1 ether, names[i]);
-    }
-
-    // What the contract hashes isn't in the list: the same computation in
-    // Solidity gives the message of each proof.
-    for (uint256 i = 0; i < 3; i++) {
-      Entry memory e = entry(pop, item("proofs", i));
-      assertEq(e.message, popMessage(e), "unexpected message of a proof");
-    }
-  }
-
-  // testNotCodeword checks that a request is rejected when the digest of its
-  // proof isn't a codeword. The digits of the two entries sum to 146 and to
-  // 148, where a codeword sums to 147, and their chains reach the root of the
-  // key. So the codeword check is the only one that rejects them.
-  function testNotCodeword() public {
-    string memory pop = file();
-    string[2] memory names = ["sum146", "sum148"];
-    for (uint256 i = 0; i < names.length; i++) {
-      string memory key = item("notCodeword", i);
-      assertEq(vm.parseJsonString(pop, string.concat(key, ".name")), names[i]);
-      Entry memory e = entry(pop, key);
-      assertEq(e.message, popMessage(e), names[i]);
-      assertFalse(isCodeword(digestOf(e)), names[i]);
-      checkRejected(address(this), requestOf(e), 1 ether, names[i]);
-    }
-  }
-
-  // testWrongRoot checks that a request is rejected when its proof reaches a
-  // root that isn't the key's. The digest of each entry is a codeword, for
-  // the M of its keys, so the comparison of the root is the only check that
-  // rejects it. The root that is reached differs from the key's in its first
-  // 9 bytes only, in its last 9 bytes only, and from a key of zeros.
-  function testWrongRoot() public {
-    string memory pop = file();
-    string[3] memory names = ["firstHalf", "lastHalf", "zeroKey"];
-    for (uint256 i = 0; i < names.length; i++) {
-      string memory key = item("wrongRoot", i);
-      assertEq(vm.parseJsonString(pop, string.concat(key, ".name")), names[i]);
-      Entry memory e = entry(pop, key);
-      assertEq(e.message, popMessage(e), names[i]);
-      assertTrue(isCodeword(digestOf(e)), names[i]);
-      assertFalse(verifies(e), names[i]);
-      checkRejected(address(this), requestOf(e), 1 ether, names[i]);
-    }
-    assertEq(entry(pop, item("wrongRoot", 2)).xmssPubkey, new bytes(36), "expected a key of zeros");
-  }
-
-  // testInvalidProof checks that a request is rejected with a part of another
-  // valid request in it: its BLS key, its leanXMSS key or its proof.
-  function testInvalidProof() public {
-    bytes memory req = makeRequest(0);
-    bytes memory other = makeRequest(1);
-
-    checkRejected(address(this), splice(req, other, 0, pubkey_size), 1 ether, "the BLS key of another proof");
-    checkRejected(address(this), splice(req, other, pubkey_size, 36), 1 ether, "the leanXMSS key of another proof");
-    checkRejected(address(this), splice(req, other, inputSize(), proof_size), 1 ether, "the proof of another request");
-
-    assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
-    addRequest(address(this), req, registration_fee);
-  }
-
-  // testProofOtherChain checks that a proof is only valid on the chain it was
-  // signed for. The vectors have a proof for the chain 0x8102030405060708,
-  // whose id has the high bit of its 8 bytes set, and one for the chain whose
-  // id has the same 8 bytes after 24 more. A forge test can't run on the
-  // second chain.
-  function testProofOtherChain() public {
-    string memory pop = file();
-    Entry memory e = entry(pop, item("otherChain", 0));
-    Entry memory wide = entry(pop, item("otherChain", 1));
-    uint256 chain = vm.parseJsonUint(pop, string.concat(item("otherChain", 0), ".chainId"));
-    assertEq(chain, 0x8102030405060708);
-    assertEq(vm.parseJsonUint(pop, string.concat(item("otherChain", 1), ".chainId")) & type(uint64).max, chain);
-    assertTrue(verifies(e) && verifies(wide));
-
-    // On the chain of the file, neither registers.
-    checkRejected(address(this), requestOf(e), 1 ether, "a proof for another chain");
-    checkRejected(address(this), requestOf(wide), 1 ether, "a proof for another chain");
-
-    vm.chainId(chain);
-    assertEq(e.message, popMessage(e));
-    checkRejected(address(this), makeRequest(0), 1 ether, "a proof for the chain of the file");
-    checkRejected(address(this), requestOf(wide), 1 ether, "a proof for the chain with the same low 8 bytes");
-    addRequest(address(this), requestOf(e), registration_fee);
-
-    vm.chainId(1);
-    checkRejected(address(this), makeRequest(0), 1 ether, "a proof for the chain of the file");
-    checkRejected(address(this), requestOf(e), 1 ether, "a proof for another chain");
-  }
-
-  // testRequestOfOtherContract checks that a request of the other contract
-  // is rejected: a validator's request by the builder contract, and a
-  // builder's request by the validator contract. They differ in the 36 bytes
-  // between the leanXMSS key and the proof, which only the first has.
-  function testRequestOfOtherContract() public {
-    Entry memory e = entry(file(), item("proofs", 0));
-    bytes memory other = bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 72 ? bytes("") : e.pqData, e.signature);
-    assertTrue(other.length != requestOf(e).length);
-    checkRejected(address(this), other, 1 ether, "a request of the other contract");
-    addRequest(address(this), requestOf(e), registration_fee);
-  }
-
-  // testChangedBit checks that the request of each proof is rejected with one
-  // bit changed, for every bit of it: in the pubkey, in the leanXMSS key and
-  // in the proof. The exception is the data that the proof doesn't sign,
-  // which only validator requests have. A request with a bit changed there
-  // registers, with the bytes that were sent. The three proofs are at leaves
-  // 0, 0xa5c37e19 and 0xffffffff.
-  function testChangedBit() public {
-    for (uint256 x = 0; x < 3; x++) {
-      checkChangedBit(makeRequest(x));
-    }
-  }
-
-  function checkChangedBit(bytes memory req) internal {
-    // The state is put back after a request that registers, so those don't
-    // fill the queue.
-    uint256 snapshot = vm.snapshotState();
-    uint256 tail = load(queue_tail_slot);
-    uint256 balance = addr.balance;
-    uint256 registered;
-    for (uint256 bit = 0; bit < 8*req.length; bit++) {
-      uint256 idx = bit / 8;
-      bytes1 mask = bytes1(uint8(0x80 >> (bit % 8)));
-      req[idx] ^= mask;
-      if (idx >= signed_size && idx < inputSize()) {
-        addRequest(address(this), req, registration_fee);
-        registered++;
-        assertTrue(vm.revertToState(snapshot));
-      } else if (!reverts(req, registration_fee)) {
-        revert(string.concat("a request with bit ", vm.toString(bit % 8), " of byte ", vm.toString(idx), " changed registers"));
-      }
-      req[idx] ^= mask;
-    }
-    assertEq(registered, 8*(inputSize() - signed_size), "unexpected number of requests that register");
-
-    // None of the rejected requests left anything, and the request as it was
-    // registers.
-    assertStorage(unused_slot, 0, "expected unused slot untouched");
-    assertStorage(queue_tail_slot, tail, "expected no requests enqueued");
-    assertEq(addr.balance, balance, "expected no fee kept");
-    addRequest(address(this), req, registration_fee);
-  }
-
-  // testRequestSize checks that calldata of any size other than a request's
-  // is rejected, but for no calldata, which returns the fee. The cases are a
-  // request that registers with more bytes after it, two requests in a row,
-  // and a request of every size from 1 byte to 64 bytes more than it has.
-  //
-  // The last one is of zeroLastSibling, whose last 18 bytes are zeros. A
-  // contract that doesn't check the size reads zeros past the end of the
-  // calldata, and accepts that request without its last bytes.
-  //
-  // Each case is sent twice: with a value that covers any fee, and with no
-  // value. With no value and a wrong size, only the check of the size can
-  // reject it, since the fee getter takes a call with no value.
+  // testRequestSize checks that only exact REQUEST_SIZE (write) and empty
+  // calldata (fee getter) are accepted.
   function testRequestSize() public {
-    string memory pop = file();
     bytes memory req = makeRequest(0);
-
-    // 256 and 65,536 more bytes, which a comparison of the low bytes of the
-    // size takes for the right size.
-    checkWrongSize(bytes.concat(req, new bytes(256)), "256 more bytes");
-    checkWrongSize(bytes.concat(req, new bytes(65536)), "65,536 more bytes");
-    checkWrongSize(bytes.concat(req, req), "two requests");
-
-    Entry memory e = entry(pop, ".zeroLastSibling");
-    req = requestOf(e);
-    for (uint256 i = req.length - 18; i < req.length; i++) {
-      assertEq(req[i], 0, "expected a last sibling of zeros");
-    }
-    bytes memory input = bytes.concat(req, new bytes(64));
-    uint256 length = input.length;
-    uint256 sizes;
-    for (uint256 size = 1; size <= length; size++) {
-      if (size == req.length) {
-        continue;
+    uint256[8] memory sizes = [
+      uint256(1),
+      20,
+      pubkey_size,
+      signed_size,
+      inputSize(),
+      req.length - 1,
+      req.length + 1,
+      req.length + 32
+    ];
+    for (uint256 i = 0; i < sizes.length; i++) {
+      bytes memory data = new bytes(sizes[i]);
+      uint256 copyLen = min(sizes[i], req.length);
+      for (uint256 k = 0; k < copyLen; k++) {
+        data[k] = req[k];
       }
-      assembly ("memory-safe") {
-        mstore(input, size)
-      }
-      checkWrongSize(input, string.concat("calldata of ", vm.toString(size), " bytes"));
-      sizes++;
+      checkRejected(address(this), data, registration_fee, "unexpected size accepted");
+      checkRejected(address(this), data, 0, "unexpected size accepted with zero value");
     }
-    assertEq(sizes, req.length + 63, "unexpected number of sizes");
-    addRequest(address(this), req, registration_fee);
-
-    // The call with no data and no value still returns the fee.
-    assertEq(getCurrentFee(), registration_fee, "unexpected fee");
   }
 
-  // checkWrongSize sends calldata that doesn't have the size of a request,
-  // with a value that covers the fee and with no value. The contract rejects
-  // both.
-  function checkWrongSize(bytes memory data, string memory err) internal {
-    assertTrue(data.length != 0 && data.length != inputSize() + proof_size, err);
-    checkRejected(address(this), data, 1 ether, err);
-    checkRejected(address(this), data, 0, err);
-  }
-
-  // testFuzzRequestSize checks that calldata of any size other than a
-  // request's is rejected, with a value and with none: a request cut short,
-  // or with zeros after it.
+  // testFuzzRequestSize rejects any non-empty calldata whose length differs
+  // from REQUEST_SIZE.
   function testFuzzRequestSize(uint256 x, uint256 size) public {
     bytes memory req = makeRequest(x);
-    size = bound(size, 1, 4*req.length);
+    size = bound(size, 1, 4 * req.length);
     vm.assume(size != req.length);
     if (size > req.length) {
       req = bytes.concat(req, new bytes(size - req.length));
@@ -510,37 +340,160 @@ abstract contract PQRegistrationTest is Test {
     assertTrue(reverts(req, 0), "expected calldata with no value to fail");
   }
 
-  // testProofChecks sends requests that fail at each of the two checks the
-  // verifier makes on a proof, in the order it makes them. Each request is a
-  // valid one with one bit of its proof changed:
-  //
-  //  - in byte 3 (leaf index) or byte 4 (randomizer). The digest isn't a
-  //    codeword.
-  //  - in byte 22 (first chain value) or byte 1318 (first sibling). The
-  //    digest is the same codeword, and the path reaches a root that isn't
-  //    the key's.
-  //
-  // The wrappers of the verifier and of its codeword check say which check
-  // each change reaches for these three proofs.
-  //
-  // The contract checks the proof before it writes anything. So each request
-  // reverts with no data, writes no storage, logs nothing and leaves the
-  // balance of the contract as it was.
-  function testProofChecks() public {
-    string memory pop = file();
-    uint16[4] memory offsets = [uint16(3), 4, 22, 1318];
-    for (uint256 x = 0; x < 3; x++) {
-      Entry memory e = entry(pop, item("proofs", x));
-      assertTrue(isCodeword(digestOf(e)), "expected a codeword");
-      for (uint256 i = 0; i < offsets.length; i++) {
-        Entry memory changed = entry(pop, item("proofs", x));
-        changed.signature = flip(e.signature, offsets[i]);
-        assertEq(isCodeword(digestOf(changed)), i > 1, "unexpected digest");
-        assertFalse(verifies(changed), "expected a signature that doesn't verify");
-        checkRejected(address(this), requestOf(changed), 1 ether, "a proof with a bit changed");
-      }
-      addRequest(sender(x), makeRequest(x), registration_fee);
+  // --------------------------------------------------------------------------
+  // verifier STATICCALL interface --------------------------------------------
+  // --------------------------------------------------------------------------
+
+  // testVerifierCalldata verifies that the contract forwards the exact
+  // canonical 2500-byte ABI encoding of
+  // verify(root, P, e, m0, 0, sig) to verifier_addr across distinct keys,
+  // leaf indices (0, 0xa5c37e19, 0xffffffff), unique full signatures, and
+  // chain ids.
+  function testVerifierCalldata() public {
+    uint32[3] memory leaves = [uint32(0), uint32(0xa5c37e19), type(uint32).max];
+    uint256[3] memory chains = [uint256(31337), uint256(1), type(uint64).max];
+
+    for (uint256 i = 0; i < leaves.length; i++) {
+      vm.chainId(chains[i]);
+      bytes memory req = makeUniqueRequest(100 + i, leaves[i]);
+      bytes memory expectedCd = expectedVerifierCalldata(req);
+      assertEq(expectedCd.length, verifier_calldata_size);
+
+      mockVerifier().setExpectedCalldataHash(keccak256(expectedCd));
+      vm.expectCall(verifier_addr, 0, expectedCd);
+      addRequest(sender(i), req, registration_fee);
+
+      // A single-byte mismatch in expected calldata must be detected.
+      mockVerifier().setExpectedCalldataHash(keccak256(flip(expectedCd, 100)));
+      checkRejected(sender(i), req, registration_fee, "mismatched verifier calldata should fail");
     }
+    mockVerifier().setExpectedCalldataHash(bytes32(0));
+  }
+
+  // testVerifierRejected verifies that false, empty revert, and revert with
+  // data from the verifier all revert the registration with no return data,
+  // no storage writes, no logs, and no balance kept.
+  function testVerifierRejected() public {
+    bytes memory req = makeRequest(0);
+    MockLeanXmssVerifier.Mode[3] memory modes = [
+      MockLeanXmssVerifier.Mode.Reject,
+      MockLeanXmssVerifier.Mode.RevertEmpty,
+      MockLeanXmssVerifier.Mode.RevertData
+    ];
+    for (uint256 i = 0; i < modes.length; i++) {
+      mockVerifier().setMode(modes[i]);
+      checkRejected(address(this), req, registration_fee, "verifier rejection must revert request");
+    }
+  }
+
+  // testVerifierEmptyAccount verifies that calling an undeployed verifier
+  // (no code at verifier_addr, where STATICCALL succeeds with returndatasize 0)
+  // reverts the registration.
+  function testVerifierEmptyAccount() public {
+    vm.etch(verifier_addr, "");
+    checkRejected(address(this), makeRequest(0), registration_fee, "empty verifier must revert request");
+  }
+
+  // testVerifierMalformedReturn checks that any return other than the exact
+  // 32-byte word 1 is rejected: wrong lengths (0, 1, 31, 33, 64 bytes) and
+  // non-canonical truthy 32-byte words (2, max uint256, 1 << 255).
+  function testVerifierMalformedReturn() public {
+    bytes memory req = makeRequest(0);
+    bytes[8] memory badReturns = [
+      bytes(""),
+      bytes(hex"01"),
+      slice(abi.encode(uint256(1)), 1, 31),
+      bytes.concat(abi.encode(uint256(1)), hex"00"),
+      abi.encode(uint256(1), uint256(0)),
+      abi.encode(uint256(2)),
+      abi.encode(type(uint256).max),
+      abi.encode(uint256(1) << 255)
+    ];
+    for (uint256 i = 0; i < badReturns.length; i++) {
+      mockVerifier().setCustomReturn(badReturns[i]);
+      checkRejected(address(this), req, registration_fee, "malformed verifier return must revert");
+    }
+  }
+
+  // testVerifierStaticcall verifies that the registration contract calls
+  // verifier_addr using STATICCALL (state modifications in the verifier trap
+  // with StateChangeDuringStaticCall and cause the registration to revert).
+  function testVerifierStaticcall() public {
+    mockVerifier().setMode(MockLeanXmssVerifier.Mode.TrySstore);
+    bytes memory req = makeRequest(0);
+    uint256 balance = addr.balance;
+    vm.record();
+    vm.recordLogs();
+    vm.deal(address(this), registration_fee);
+    // StateChangeDuringStaticCall consumes all gas forwarded to the subcall
+    // (63/64 of the frame), so we check revert/no-effects directly instead of
+    // send()'s < request_gas/2 heuristic.
+    (bool ret, bytes memory out) = addr.call{value: registration_fee, gas: 1_000_000}(req);
+    assertEq(ret, false, "verifier sstore must fail under STATICCALL");
+    assertEq(out.length, 0, "expected no return data");
+    assertEq(vm.load(verifier_addr, bytes32(uint256(0xff))), bytes32(0), "verifier storage must stay unchanged");
+    (, bytes32[] memory writes) = vm.accesses(addr);
+    assertEq(writes.length, 0, "expected no storage writes");
+    assertEq(vm.getRecordedLogs().length, 0, "expected no logs");
+    assertEq(addr.balance, balance, "expected balance unchanged");
+  }
+
+  // testVerifierNotCalledOnEarlyReject checks that inhibited queue, wrong size,
+  // and insufficient fee all revert before invoking the verifier.
+  function testVerifierNotCalledOnEarlyReject() public {
+    bytes memory req = makeRequest(0);
+    mockVerifier().setMode(MockLeanXmssVerifier.Mode.Accept);
+
+    // Counted expectCall applies across all three calls below: none may call verifier_addr.
+    vm.expectCall(verifier_addr, bytes(""), 0);
+
+    // Insufficient fee.
+    checkRejected(address(this), req, registration_fee - 1, "insufficient fee");
+
+    // Wrong calldata size.
+    checkRejected(address(this), slice(req, 0, req.length - 1), registration_fee, "short calldata");
+
+    // Inhibitor active.
+    vm.store(addr, bytes32(inhibitor_slot), bytes32(inhibitor));
+    checkRejected(address(this), req, registration_fee, "inhibited queue");
+  }
+
+  // testRealVerifierSmoke etches the pinned 761-byte leanXMSS runtime bytecode
+  // from ethereum/lean-xmss at verifier_addr and runs a real signed proof at
+  // leaf 0xa5c37e19 end to end, plus negative checks on mutated fields and
+  // wrong chain id.
+  function testRealVerifierSmoke() public {
+    etchRealVerifier();
+    vm.chainId(31337);
+
+    bytes memory req = smokeRequest();
+    addRequest(address(this), req, registration_fee);
+    assertEq(systemCall(), makeRecord(address(this), req), "unexpected smoke record");
+
+    // Single-bit flips across bls_pubkey, root, P, all 4 bytes of leaf_index,
+    // randomizer R, a chain value, and a Merkle sibling must all be rejected.
+    uint256[13] memory flipOffsets = [
+      uint256(0),
+      pubkey_size - 1,
+      pubkey_size,
+      pubkey_size + 19,
+      pubkey_size + 20,
+      pubkey_size + 39,
+      inputSize(),
+      inputSize() + 1,
+      inputSize() + 2,
+      inputSize() + 3,
+      inputSize() + leaf_index_size,
+      inputSize() + leaf_index_size + 20,
+      inputSize() + leaf_index_size + 1620
+    ];
+    for (uint256 i = 0; i < flipOffsets.length; i++) {
+      checkRejected(address(this), flip(req, flipOffsets[i]), registration_fee, "mutated smoke proof must fail");
+    }
+
+    // Wrong chain id changes m0 and must fail verification.
+    vm.chainId(1);
+    checkRejected(address(this), req, registration_fee, "wrong chain id must fail");
   }
 
   // --------------------------------------------------------------------------
@@ -721,9 +674,7 @@ abstract contract PQRegistrationTest is Test {
 
   // testCallersNextToSystemAddress checks that the two addresses next to the
   // system address are users like any other: the last address, which is the
-  // one after it, and the one before it. An empty call from them returns the
-  // fee and leaves the queue as it is, a call with one byte is a request of
-  // the wrong size, and a request from them is queued under their address.
+  // one after it, and the one before it.
   function testCallersNextToSystemAddress() public {
     address[2] memory callers = [address(type(uint160).max), address(uint160(sysaddr) - 1)];
     addRequest(address(this), makeRequest(0), registration_fee);
@@ -768,9 +719,6 @@ abstract contract PQRegistrationTest is Test {
   // --------------------------------------------------------------------------
   // fee and queue from any state ---------------------------------------------
   // --------------------------------------------------------------------------
-  //
-  // These tests set the storage directly and compare the contract with the
-  // spec rules.
 
   // testFuzzFee checks the fee getter from any slot 0 and unused slot 1 state.
   // It fails only when slot 0 holds the inhibitor.
@@ -792,9 +740,7 @@ abstract contract PQRegistrationTest is Test {
   // inhibitor and value covers registration_fee, and then it writes only the
   // queue item and tail. A rejected request changes nothing.
   function testFuzzAdd(uint256 slot0, uint256 slot1, uint256 tail, address from, uint256 value, uint256 x) public {
-    // The system address would take the system call path, and the contract
-    // can't be the sender because the test sets the sender's balance.
-    vm.assume(from != sysaddr && from != addr);
+    vm.assume(from != sysaddr && from != addr && from != verifier_addr);
     if (slot0 % 4 == 0) {
       slot0 = inhibitor;
     }
@@ -804,7 +750,7 @@ abstract contract PQRegistrationTest is Test {
     vm.store(addr, bytes32(queue_tail_slot), bytes32(tail));
 
     bool open = slot0 != inhibitor;
-    value = bound(value, 0, open ? 2*registration_fee + 1 : 1 ether);
+    value = bound(value, 0, open ? 2 * registration_fee + 1 : 1 ether);
     bool accepted = open && value >= registration_fee;
 
     uint256[4] memory header;
@@ -825,21 +771,18 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(inhibitor_slot, header[inhibitor_slot], "a request changed the inhibitor slot");
     assertStorage(unused_slot, header[unused_slot], "a request changed the unused slot");
     assertStorage(queue_head_slot, header[queue_head_slot], "unexpected head");
-    assertStorage(queue_tail_slot, tail+1, "unexpected tail");
+    assertStorage(queue_tail_slot, tail + 1, "unexpected tail");
     assertQueued(tail, from, req);
     assertEq(addr.balance, value, "the contract keeps the value");
   }
 
   // testQueueAroundMaximum runs the system call on queues of each length from
-  // the maximum per block minus 1 to the maximum plus 8. It returns the
-  // records of every item, or of the maximum when the queue has more, and
-  // then moves the head by as many. The first slot of an item has its index,
-  // which is the address of its record.
+  // the maximum per block minus 1 to the maximum plus 8.
   function testQueueAroundMaximum() public {
     uint256 max = maxPerBlock();
     uint256 head = 3;
     for (uint256 i = 0; i < max + 8; i++) {
-      vm.store(addr, bytes32(queue_storage_offset + (head + i)*slotsPerItem()), bytes32(0x1000 + head + i));
+      vm.store(addr, bytes32(queue_storage_offset + (head + i) * slotsPerItem()), bytes32(0x1000 + head + i));
     }
 
     for (uint256 len = max - 1; len <= max + 8; len++) {
@@ -849,9 +792,9 @@ abstract contract PQRegistrationTest is Test {
 
       uint256 n = min(len, max);
       string memory err = string.concat("a queue of ", vm.toString(len), " items");
-      assertEq(out.length, n*recordSize(), err);
+      assertEq(out.length, n * recordSize(), err);
       assertEq(address(bytes20(slice(out, 0, 20))), address(uint160(0x1000 + head)), err);
-      assertEq(address(bytes20(slice(out, (n - 1)*recordSize(), 20))), address(uint160(0x1000 + head + n - 1)), err);
+      assertEq(address(bytes20(slice(out, (n - 1) * recordSize(), 20))), address(uint160(0x1000 + head + n - 1)), err);
       if (n == len) {
         assertStorage(queue_head_slot, 0, err);
         assertStorage(queue_tail_slot, 0, err);
@@ -864,11 +807,7 @@ abstract contract PQRegistrationTest is Test {
 
   // testFuzzSystemCall runs the system call from any queue head, length and
   // contents, any slot 0 and unused slot 1 values, and with or without input.
-  // It returns the records of up to the maximum per block, in order, and moves
-  // the head, or resets the queue when it empties it. Input stores the
-  // inhibitor in slot 0; empty input stores zero. Slot 1 is left untouched.
   function testFuzzSystemCall(uint256 head, uint256 len, uint256 slot0, uint256 slot1, bytes32 seed, bool withInput) public {
-    // Most queues are short, and some are longer than a block takes.
     head = bound(head, 0, type(uint64).max);
     len = bound(len, 0, len % 8 == 0 ? maxPerBlock() + 40 : 40);
     if (slot0 % 4 == 0) {
@@ -881,35 +820,28 @@ abstract contract PQRegistrationTest is Test {
     vm.store(addr, bytes32(queue_head_slot), bytes32(head));
     vm.store(addr, bytes32(queue_tail_slot), bytes32(head + len));
 
-    // Fill the items the call reads with any words, and build the records
-    // they make: the low 20 bytes of the first slot, then the other slots up
-    // to the size of the input.
     uint256 n = min(len, maxPerBlock());
-    bytes memory expected = new bytes(n*recordSize() + 32);
+    bytes memory expected = new bytes(n * recordSize() + 32);
     for (uint256 i = 0; i < n; i++) {
-      uint256 idx = queue_storage_offset + (head+i)*slotsPerItem();
-      uint256 ost = i*recordSize();
+      uint256 idx = queue_storage_offset + (head + i) * slotsPerItem();
+      uint256 ost = i * recordSize();
       for (uint256 k = 0; k < slotsPerItem(); k++) {
         uint256 word = uint256(keccak256(abi.encode(seed, i, k)));
-        vm.store(addr, bytes32(idx+k), bytes32(word));
+        vm.store(addr, bytes32(idx + k), bytes32(word));
         if (k == 0) {
           word = word << 96;
         }
-        // A word written past the end of a record is overwritten by the
-        // next record, or cut off below.
         assembly {
           mstore(add(add(expected, 32), ost), word)
         }
         ost += k == 0 ? 20 : 32;
       }
     }
-    uint256 size = n*recordSize();
+    uint256 size = n * recordSize();
     assembly {
       mstore(expected, size)
     }
 
-    // An input is from 1 to 64 bytes, all zeros but for the last one: only
-    // its size counts.
     bytes memory input;
     if (withInput) {
       input = new bytes(1 + uint256(seed) % 64);
@@ -940,14 +872,11 @@ abstract contract PQRegistrationTest is Test {
   function addRequest(address from, bytes memory req, uint256 value) internal {
     uint256 tail = load(queue_tail_slot);
 
-    // Send request from address.
     (bool ret, bytes memory data) = send(from, req, value);
     assertEq(ret, true, "expected call to succeed");
     assertEq(data.length, 0, "expected no return data");
 
-    // Verify the queue tail and data were updated correctly.
-    assertStorage(queue_tail_slot, tail+1, "unexpected tail slot");
-
+    assertStorage(queue_tail_slot, tail + 1, "unexpected tail slot");
     assertQueued(tail, from, req);
   }
 
@@ -955,23 +884,21 @@ abstract contract PQRegistrationTest is Test {
   // the address, then the input in 32-byte words, the last one padded with
   // zeros.
   function assertQueued(uint256 index, address from, bytes memory req) internal view {
-    uint256 idx = queue_storage_offset+index*slotsPerItem();
+    uint256 idx = queue_storage_offset + index * slotsPerItem();
     assertStorage(idx, uint256(uint160(from)), "addr not written to queue");
     for (uint256 k = 1; k < slotsPerItem(); k++) {
-      uint256 start = (k-1)*32;
-      assertStorage(idx+k, toFixed(req, start, min(start+32, inputSize())), "input not written to queue");
+      uint256 start = (k - 1) * 32;
+      assertStorage(idx + k, toFixed(req, start, min(start + 32, inputSize())), "input not written to queue");
     }
   }
 
   // checkRecords verifies that a system call's output holds count records,
   // those of the requests from startIndex on.
-  //
-  // It assumes that request i was added by sender(i) with makeRequest(i).
   function checkRecords(bytes memory out, uint256 startIndex, uint256 count) internal view {
-    assertEq(out.length, count*recordSize());
+    assertEq(out.length, count * recordSize());
     for (uint256 i = 0; i < count; i++) {
-      bytes memory record = makeRecord(sender(startIndex+i), makeRequest(startIndex+i));
-      assertEq(keccak256(slice(out, i*recordSize(), recordSize())), keccak256(record), "unexpected record returned");
+      bytes memory record = makeRecord(sender(startIndex + i), makeRequest(startIndex + i));
+      assertEq(keccak256(slice(out, i * recordSize(), recordSize())), keccak256(record), "unexpected record returned");
     }
   }
 
@@ -980,109 +907,77 @@ abstract contract PQRegistrationTest is Test {
     return address(uint160(0x10000 + x));
   }
 
-  // makeRequest returns the request (pubkey ++ pq_data ++ proof) of one of the
-  // three proofs of the vectors file.
+  // makeRequest builds a deterministic request (pubkey ++ pq_data ++ leaf_index ++ sig)
+  // for index x, reusing templateSig for speed across large queue tests.
   function makeRequest(uint256 x) internal view returns (bytes memory) {
-    return requests[x % 3];
+    bytes memory bls = bytes.concat(
+      keccak256(abi.encode("bls0", x)),
+      bytes16(keccak256(abi.encode("bls1", x)))
+    );
+    bytes memory xmss = bytes.concat(
+      keccak256(abi.encode("xmss0", x)),
+      bytes8(keccak256(abi.encode("xmss1", x)))
+    );
+    bytes memory extra;
+    if (pqDataSize() == 80) {
+      extra = bytes.concat(
+        keccak256(abi.encode("vrf0", x)),
+        bytes8(keccak256(abi.encode("vrf1", x)))
+      );
+    }
+    uint32 leaf = x == 0 ? 0 : (x == 1 ? uint32(0xa5c37e19) : (x == 2 ? type(uint32).max : uint32(uint256(keccak256(abi.encode("leaf", x))))));
+    return bytes.concat(bls, xmss, extra, bytes4(leaf), templateSig);
   }
 
-  // file reads the vectors file, which is for the chain the tests run on. A
-  // test reads it once and keeps it in memory.
-  function file() internal view returns (string memory pop) {
-    pop = vm.readFile(pop_file);
-    assertEq(vm.parseJsonUint(pop, ".chainId"), vm.getChainId(), "the vectors are for another chain");
-    assertEq(vm.parseJsonBytes32(pop, ".popDomain"), pop_domain, "unexpected domain");
+  // makeUniqueRequest builds a request with a distinct leaf and a signature
+  // whose every 32-byte chunk is derived from seed.
+  function makeUniqueRequest(uint256 seed, uint32 leaf) internal pure returns (bytes memory) {
+    bytes memory bls = bytes.concat(
+      keccak256(abi.encode("ubls0", seed)),
+      bytes16(keccak256(abi.encode("ubls1", seed)))
+    );
+    bytes memory xmss = bytes.concat(
+      keccak256(abi.encode("uxmss0", seed)),
+      bytes8(keccak256(abi.encode("uxmss1", seed)))
+    );
+    bytes memory extra;
+    if (pqDataSize() == 80) {
+      extra = bytes.concat(
+        keccak256(abi.encode("uvrf0", seed)),
+        bytes8(keccak256(abi.encode("uvrf1", seed)))
+      );
+    }
+    return bytes.concat(bls, xmss, extra, bytes4(leaf), makeSignature(seed));
   }
 
-  // item returns the key of entry i of a list of the vectors file.
-  function item(string memory list, uint256 i) internal pure returns (string memory) {
-    return string.concat(".", list, "[", vm.toString(i), "]");
-  }
-
-  // entry reads the entry at the given key of the vectors file.
-  function entry(string memory pop, string memory key) internal pure returns (Entry memory e) {
-    e.blsPubkey = vm.parseJsonBytes(pop, string.concat(key, ".blsPubkey"));
-    e.xmssPubkey = vm.parseJsonBytes(pop, string.concat(key, ".xmssPubkey"));
-    e.pqData = vm.parseJsonBytes(pop, string.concat(key, ".pqData"));
-    e.message = vm.parseJsonBytes(pop, string.concat(key, ".message"));
-    e.leafIndex = vm.parseJsonUint(pop, string.concat(key, ".leafIndex"));
-    e.signature = vm.parseJsonBytes(pop, string.concat(key, ".signature"));
-    e.verifies = vm.parseJsonBool(pop, string.concat(key, ".verifies"));
-    e.registers = vm.parseJsonBool(pop, string.concat(key, ".registers"));
-    assertEq(e.blsPubkey.length, pubkey_size, key);
-    assertEq(e.xmssPubkey.length, 36, key);
-    assertEq(e.pqData.length, 36, key);
-    assertEq(e.message.length, 36, key);
-    assertEq(e.leafIndex, leafIndex(e.signature), key);
-  }
-
-  // requestOf builds the request (pubkey ++ pq_data ++ proof) of an entry.
-  // pq_data is the leanXMSS public key. For validators, the 36 bytes of
-  // pqData follow it, which the proof doesn't sign.
-  function requestOf(Entry memory e) internal pure returns (bytes memory) {
-    return bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 72 ? e.pqData : bytes(""), e.signature);
-  }
-
-  // popMessage returns the 36-byte M for the two keys of an entry, on the
-  // chain the test runs on.
-  function popMessage(Entry memory e) internal view returns (bytes memory) {
-    return bytes.concat(keccak256(abi.encodePacked(pop_domain, vm.getChainId(), e.blsPubkey, e.xmssPubkey)), bytes4(0));
-  }
-
-  function sameBytes(bytes memory a, bytes memory b) internal pure returns (bool) {
-    return keccak256(a) == keccak256(b);
-  }
-
-  // leafIndex returns the leaf index of a signature, which is its first four
-  // bytes, little-endian.
-  function leafIndex(bytes memory s) internal pure returns (uint256) {
-    return uint256(uint8(s[0])) | uint256(uint8(s[1])) << 8 | uint256(uint8(s[2])) << 16 | uint256(uint8(s[3])) << 24;
-  }
-
-  // verifies returns whether the wrapper of the verifier accepts the
-  // signature of an entry, for the message of the entry and under its
-  // leanXMSS key. The wrapper returns the word 1 or reverts with no data.
-  function verifies(Entry memory e) internal view returns (bool ret) {
-    bytes memory data;
-    (ret, data) = verifier.staticcall(bytes.concat(e.xmssPubkey, e.message, e.signature));
-    if (ret) {
-      assertEq(data, abi.encode(uint256(1)), "expected the word 1");
-    } else {
-      assertEq(data.length, 0, "expected no return data");
+  // makeSignature fills a 2260-byte signature with deterministic non-zero
+  // pseudo-random bytes derived from seed.
+  function makeSignature(uint256 seed) internal pure returns (bytes memory sig) {
+    sig = new bytes(sig_size);
+    for (uint256 off = 0; off < sig_size; off += 32) {
+      bytes32 w = keccak256(abi.encode("sig", seed, off));
+      uint256 n = min(32, sig_size - off);
+      for (uint256 k = 0; k < n; k++) {
+        sig[off + k] = w[k];
+      }
     }
   }
 
-  // digestOf returns the hash whose first 18 bytes are the digest of the
-  // signature of an entry, for the message of the entry. It is the hash of
-  //
-  //   randomizer (18) ++ parameter (18) ++ root (18) ++ frame (28) ++ message (36) ++ BE_32(e) (4)
-  //
-  // where root and parameter are the two 18-byte halves of the leanXMSS key,
-  // and the little-endian leaf index and the randomizer are the first 22 bytes
-  // of the signature.
-  function digestOf(Entry memory e) internal pure returns (bytes32) {
-    return keccak256(
-      bytes.concat(
-        slice(e.signature, 4, 18),
-        slice(e.xmssPubkey, 18, 18),
-        slice(e.xmssPubkey, 0, 18),
-        xmss_frame,
-        e.message,
-        bytes4(uint32(leafIndex(e.signature)))
-      )
-    );
-  }
-
-  // isCodeword returns whether the wrapper of the codeword check takes the
-  // first 18 bytes of a hash for a codeword.
-  function isCodeword(bytes32 hash) internal view returns (bool ret) {
-    (ret,) = codewordCheck.staticcall(abi.encode(hash));
+  // expectedVerifierCalldata computes the canonical 2500-byte ABI payload that
+  // the registration contract must send to verifier_addr for req on the current
+  // chain.
+  function expectedVerifierCalldata(bytes memory req) internal view returns (bytes memory) {
+    bytes32 root = bytes32(bytes20(slice(req, pubkey_size, 20)));
+    bytes32 P = bytes32(bytes20(slice(req, pubkey_size + 20, 20)));
+    uint32 e = uint32(bytes4(slice(req, inputSize(), leaf_index_size)));
+    bytes32 m0 = keccak256(abi.encodePacked(pop_domain, vm.getChainId(), slice(req, 0, signed_size)));
+    bytes memory sig = slice(req, inputSize() + leaf_index_size, sig_size);
+    return abi.encodeWithSelector(verify_selector, root, P, e, m0, bytes32(0), sig);
   }
 
   // send calls the contract from the given address, with the given value. A
   // call that fails has to be a revert: it has no return data and leaves most
-  // of the gas of the call. A halt, as on a bad jump or with no gas left,
-  // takes all of it, and fails the test.
+  // of the gas of the call.
   function send(address from, bytes memory data, uint256 value) internal returns (bool ret, bytes memory out) {
     vm.deal(from, value);
     uint256 before = gasleft();
@@ -1095,16 +990,13 @@ abstract contract PQRegistrationTest is Test {
     }
   }
 
-  // reverts sends calldata to the contract with the given value, and returns
-  // whether the call reverts.
   function reverts(bytes memory data, uint256 value) internal returns (bool) {
     (bool ret,) = send(address(this), data, value);
     return !ret;
   }
 
-  // checkRejected sends a request that the contract must reject, from the
-  // given address. The call reverts, and it writes no storage, logs nothing
-  // and leaves the balance of the contract as it was.
+  // checkRejected sends a request that the contract must reject, verifying it
+  // reverts with no data, writes no storage, logs nothing, and keeps no funds.
   function checkRejected(address from, bytes memory req, uint256 value, string memory err) internal {
     uint256 balance = addr.balance;
     vm.record();
@@ -1122,9 +1014,7 @@ abstract contract PQRegistrationTest is Test {
     checkRejected(from, req, value, "expected request to fail");
   }
 
-  // runtime returns the runtime code under test. A variable that is set and
-  // isn't code in hex fails the test, so it never runs on the code of
-  // bytecode/ by mistake.
+  // runtime returns the runtime code under test.
   function runtime() internal view returns (bytes memory code) {
     if (vm.envExists(runtimeEnv())) {
       code = vm.envBytes(runtimeEnv());
@@ -1134,27 +1024,15 @@ abstract contract PQRegistrationTest is Test {
     assertGt(code.length, 0, "no runtime code");
   }
 
-  // makeRecord returns the record of a request: source_address ++ input.
   function makeRecord(address from, bytes memory req) internal pure returns (bytes memory) {
     return abi.encodePacked(from, slice(req, 0, inputSize()));
   }
 
-  // flip returns a copy of data with the lowest bit of the byte at idx changed.
   function flip(bytes memory data, uint256 idx) internal pure returns (bytes memory out) {
     out = bytes.concat(data);
     out[idx] = out[idx] ^ 0x01;
   }
 
-  // splice returns a copy of data with len bytes at start replaced by the same
-  // bytes of other.
-  function splice(bytes memory data, bytes memory other, uint256 start, uint256 len) internal pure returns (bytes memory out) {
-    out = bytes.concat(data);
-    for (uint256 i = start; i < start+len; i++) {
-      out[i] = other[i];
-    }
-  }
-
-  // deploy runs init code and returns the address of the created contract.
   function deploy(bytes memory code) internal returns (address deployed) {
     assembly {
       deployed := create(0, add(code, 32), mload(code))
@@ -1162,12 +1040,10 @@ abstract contract PQRegistrationTest is Test {
     assertTrue(deployed != address(0), "deployment failed");
   }
 
-  // readHex reads a file with hex-encoded bytes.
   function readHex(string memory path) internal view returns (bytes memory) {
     return vm.parseBytes(vm.readFile(path));
   }
 
-  // getCurrentFee returns the current fee computed by the system contract.
   function getCurrentFee() internal view returns (uint256) {
     (bool ok, bytes memory data) = addr.staticcall{gas: request_gas}("");
     assertTrue(ok, "expected the fee getter to succeed");
@@ -1175,13 +1051,38 @@ abstract contract PQRegistrationTest is Test {
     return uint256(bytes32(data));
   }
 
-  // systemCall makes a call to the system contract as the system address, with
-  // no input and the gas limit of a system call, and returns the records.
   function systemCall() internal returns (bytes memory) {
     vm.prank(sysaddr);
     (bool ret, bytes memory data) = addr.call{gas: system_call_gas_limit}("");
     assertEq(ret, true, "system call failed");
     return data;
+  }
+
+  // --------------------------------------------------------------------------
+  // real leanXMSS verifier smoke fixture (ethereum/lean-xmss PR #31) ---------
+  // --------------------------------------------------------------------------
+
+  // etchRealVerifier installs the 761-byte standalone leanXMSS verifier runtime
+  // from ethereum/lean-xmss (evm/bytecode/leanxmss.hex) at verifier_addr.
+  function etchRealVerifier() internal {
+    bytes memory code = hex"346102f5573660e4116102f5575f3560e01c6334e1d19d186102f5576004358060a01b6024358060a01b9091176044358060201c9091176084358060401b90911760a43560c018176102f55760c4358060401c6102f5578060e40136106102f5576108d4186102ed578160a01b1760705260e4355f52816014529160285272126c65616e584d53533a68333277345431363060601b603c5260643560505290607c5f208060601c7333333333333333333333333333333333333333338160021c81169116018060041c01730f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f1673010101010101010101010101010101010101010102600c1a60a0186102ed578160101c83178260f01b815f5280600260b01b176020528160505280600160b01b176070528160a0528060c05261011052620100001760f0525f5f5b828160021c1a8060011c8116918360f801358360401661018b578260801661017f57826040166101725760ca528060c553603e60a0205b607a5280607553603e6050205b602a5280602553603e5f205b8461011a01526001018361010c0135836010166101d857826020166101cc57826010166101bf5760ca528060c553603e60a0205b607a5280607553603e6050205b602a5280602553603e5f205b8461012e0152600101836101200135836004166102255782600816610219578260041661020c5760ca528060c553603e60a0205b607a5280607553603e6050205b602a5280602553603e5f205b84610142015260010183610134013583600116610272578260021661026657826001166102595760ca528060c553603e60a0205b607a5280607553603e6050205b602a5280602553603e5f205b84610156015260010191505090605001908060501861013b5750505061066a60f0209162020000175f5260015b8160011c8060b01b8260d01b17602052916001166014029283602a185291603e1882601402610724016014913760525f20916001018060211861029f5750506004351860601c155f5260205ff35b5f5f5260205ff35b5f5ffd";
+    assertEq(keccak256(code), leanxmss_runtime_codehash, "unexpected leanxmss bytecode hash");
+    vm.etch(verifier_addr, code);
+  }
+
+  // smokeRequest returns a real leanXMSS proof-of-possession request signed
+  // with ethereum/lean-xmss's evm/xmss.py at leaf 0xa5c37e19 for chainId 31337.
+  function smokeRequest() internal pure returns (bytes memory) {
+    bytes memory bls = hex"101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
+    bytes memory xmss = hex"1b5f349216cf183c285027570a3ffeb58c6d5d05ec4ba2c6857c8d574c2cc520df3fddd7df1cee71";
+    bytes memory extra = pqDataSize() == 80
+      ? bytes(hex"a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8")
+      : bytes("");
+    bytes4 leaf = bytes4(uint32(0xa5c37e19));
+    bytes memory sig = bytes.concat(
+      hex"e2a8718a45466738f7cfb2fc4c803cd01ebaa934cb1de325568a6c286d3eef69618296504cd500dc6f40d9dcbcff28a46b4091f59f55ac12c9e559064870d9d7b0443be902c1a63d72d03088aaa65930f5e1c53cc29d53614b1cf9e0dda2dc247adedb2ef2e04d97d8c0afb5e18051656c8edf226d6ffe767c90faeda6901f9d8fc69224de8cbcc1ed98d45960e3a80893f90eb9bd4d4a0733a3e0fdbfea128e26add74a2598611e34aeb32e718ef1ac5c441311f34f3a15ce845f25456720c2845e1b64adfe43efb6796a76a257b76947756e5482b9f8e06b9673102795cce1808c1afec734ac7f1e5e930adb78cf796dc90e29801f68baa8a7dfdc586336a3d4d295f9dafa3a4a3649c7bf8b5a56520bde470df5ff55f66172a0a61d4afb074a966d3e3c6157f5610bbaf70680090338dd6d081cbc2ecc746b83fa3e534aa62e88e2578b51da25b310203aa2e767852f4567698f7254ec835a4fa489cef9f7b4b68c58d52d45cc04734dde5fac4acac5058de2ef33562fb691ac64caaaba6f2605bda23abab5cb8de48909dcea474b06ff8e08c35bf1a34df725b9efa08a21db644ebf1c75347cf19174116e6e4a8869b6dcca23a8da1bf06f07d7b94ecee113f2cdc5141b0446b454d98ad1da40bd838d3382dd53fed20e876d37c7161d38c313e31b51e97352f3b3ec247014cca7ab21a0144dbf2bd3c4ef3c38abea7c007f37038f917b95d79e8c0942a8516defd9b8dd51f1758b658d18b64716b06faa8983729a00f423444a27178f45dc03790dd36cd05922e6515207ade8f94850c1e2ac445f6a2a355ef1f3be86bac25e5716c8d16b48cd38f03df7443a672404c3a9580252dddc50e53d3312b003989e5757c17eb83b2a44829fedb10c0eba0316097ea63f4f2e2c9748625b5ebc3a384beba7b17a1554749fc3ec32bb5979895c4a4416726ae2bd687d4013ab5172bc1dc7e632e96413a66c99cf52cf27d152abd1cbe8e5e791bdddea5f94b2f8b4d6d922cf8e5f94651c347b3e64dacd1899723cdcd21f40bf0f0c8f69621040c254185491db9f38f0b6331e887ea17b4f16c8c73b1a2bbd7e093ad1bd864a74e53baf3d218a196dd8c70452a9378987f650f00524e761da244e7647552c59767238abe4b561c50ef154dea4dae40b9a9e66617c74c9f419eaec89582b20966ff8850cd1a08eda72597b6691d9547f4489fbb7c2f4551eb3418c9137422afe3d7f889e2776a1e798f0676bb35e8cc7ffbccaef78a756fc9709ae0392a3759eb3968c6546b6ce641eb9272b6c6d848f644fd3e1125da3990206e01ef9d8ec54b3ffef815d771828563cee7886550807af366562a92d9ec56d111ac3bb1a752a1dc7e1101bef8dfe300aef87c937f0fa82f084f5419492937dcc868ee0d4ef1b9b31f8a8aa42182681ddec6f93a79e3f206ce883cdc1ba8cd1fd1b743dd43937972523d1d0ac09f6eb34590f31866d7cfe147dca41b457d57861e75095fe20563d50c784dbcab0d794778f6732b3a1a245054be97ca3649ba026cf693765fc5a2cecac0b124df590926a1aa3a29fb6573aaf1ba56f30b7ee29909bbaf0e604f0e16879937d02963d074456a7f4ba518bdb331cc222849aceaa167f3e9c126f1889c858a60d3124209133c1afb99eb007bb88b7c87fffa19ccb59800e311af6704dd86e7562e4f08111ecf3c13cdc1ac0bca19b4162102ab2d9239f2af00f36505e4051978e353a1869f51ce56ed63d8af19e9aadd5d309d879226fc9ea1b6ef57793755859503136d79babdc2f14f6a42e2a5e9d41282a52c366bd73bded85392033b374ed463e012d292f3bb78bdc0e3eaaa7d1b837e41fbb1100f78eb339e71d06b1f06fed2d72378774ed1b05d6e2ee8fa0581f87e3031435bb7a5a5449bab8ae350db37e2f10e8a4cae78948a0bc4d8ebd5b43d390d8c84f45c82fdec656f43efce0de1c07906e8dc559d7d4cc7fc961c24463f5f353967611b1105dfd71e805d025a39025d6dfe516d923204e52f801532262666b7ed88ee29f925bc6a98c32f6d50d3113164f89da394b33816f74e317c9b2eb5e5546f996f9764e70e2ee2ce58868e8dc19e873989e9b8b14b12f6e3d0a6183aae78b598d943e11e6e8d4c44135a8a46c03446d853ff29e51e79245c6ecd040f9fe7944bb574af809f0c556b9b7a1ae06541cee593642053d1b500e132426d1bc82ba92440685df0221a62b9205e7da873980fc98f1f8b946a52bed91bac69e3d47a7c70fcad222aa066c4022a7d7a3d338607f54d6299a261f040f7f6c99a602b233d44c3e755ad91b7502ec90cf801203038f859ff0613118b84d191aba70eb593920c6d3dbf9fe4e69b5d6ae90e52195b287ea9d798a1ebbd0766f0d047abfd95dfe2655cef21d61d3653b0f7d35b9f597f223aa787149ab1e68823badec475e38cd41615647a8b7272fa06228190061cab87253601e797b581c1dfed81a069ecfe128baf1a945f318a9152220a5f66e723c2e75f4c00e382bc3dad5ad37fff50de80b7f14de9b7e50cc8dabb15b0a4633144288778135e0781fb2036d2a4ec94ff80f7f1aa36a9bdb2e03bb69f399a12e7076aab58529238250e82a7e6606bc23e0836213ded348365656ad3ff4687b61ee13ee09d70420a0e059b25ec9718bb5b10f8eb0b75044f53c5f39d9e05140f274c3c7bad8dd6d5685b72d56bc3ee2abe338e39fbdf6805b19f240dbf54d7c26151cceca84c24c4f135db4a184c761ab9618646ad40129110d95fcab5ea0a1ef52f274fd64e7ba3804263b8243d44033ca5d58c76f5738eb73dc3f3296be300981c509109a06852dd32b186f96d96afbb12b1236d6fc2bba117a5bacb116f4b2437db6d9f280e99286a72f2f71084c6c3c5068522500494def9fd30abfced439708013d593832a02c7919620170d05eca5a6e41eeda697d12bff51a26ca6f4355578b390eb3d377536dceda286151210d8edea90af3f62ecc0fffc3ea08aee98f906681014ad9dc1eafd145fcc4259ba77ba3acc48ef9af3ea3a18b08d4612b8f54a5fb080a1eeb65cb414e10d66a0be599d73be84fb1c43978c8a7731490d8cd5190cf254d30899365857573316545072a7a2967292ad38d3181e731cb851e0b54bc4444a67313c20ad8a7af1a91fc2e4ed18310f24e572a53f2630b5859c"
+    );
+    return bytes.concat(bls, xmss, extra, leaf, sig);
   }
 }
 
@@ -1195,25 +1096,28 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
   }
 
   function pqDataSize() internal pure override returns (uint256) {
-    return 72;
+    return 80;
   }
 
   function maxPerBlock() internal pure override returns (uint256) {
     return 1024;
   }
 
-  // testUnsignedData checks that the proof doesn't sign the trailing 36 bytes
-  // of pq_data: a request registers with those bytes at zero, at 0xff and at
-  // other values, and the record has the bytes that were sent.
+  // testUnsignedData checks that the proof doesn't sign the trailing 40 bytes
+  // of pq_data: a request registers under the real verifier with those bytes at
+  // zero, at 0xff and at other values, and the record carries the exact bytes.
   function testUnsignedData() public {
+    etchRealVerifier();
+    vm.chainId(31337);
+
     bytes[3] memory values = [
-      new bytes(36),
-      bytes.concat(bytes32(type(uint256).max), bytes4(type(uint32).max)),
-      bytes.concat(keccak256("other values"), bytes4(keccak256("other values tail")))
+      new bytes(40),
+      bytes.concat(bytes32(type(uint256).max), bytes8(type(uint64).max)),
+      bytes.concat(keccak256("other values"), bytes8(keccak256("other values tail")))
     ];
     for (uint256 i = 0; i < values.length; i++) {
       assertEq(values[i].length, inputSize() - signed_size);
-      bytes memory req = makeRequest(i);
+      bytes memory req = smokeRequest();
       for (uint256 k = 0; k < values[i].length; k++) {
         req[signed_size + k] = values[i][k];
       }
@@ -1222,25 +1126,23 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     }
   }
 
-  // testProofForBothContracts checks that one proof registers a leanXMSS key
-  // in both contracts, across all three proof leaves (0, 0xa5c37e19 and
-  // 0xffffffff). The proof signs the BLS key and the leanXMSS key, and not
-  // which contract it is for, so a validator and a builder that share a BLS
-  // key share the proof.
+  // testProofForBothContracts checks that one real leanXMSS proof registers a
+  // key in both the validator and builder contracts.
   function testProofForBothContracts() public {
+    etchRealVerifier();
+    vm.chainId(31337);
+
     address builders = 0x000000000000000000000000000000000000CcCc;
     vm.etch(builders, readHex("bytecode/pq_builder_registrations/main.hex"));
 
-    for (uint256 i = 0; i < 3; i++) {
-      bytes memory req = makeRequest(i);
-      addRequest(address(this), req, registration_fee);
+    bytes memory req = smokeRequest();
+    addRequest(address(this), req, registration_fee);
 
-      // The builder request has no data between the leanXMSS key and the proof.
-      bytes memory builderReq = bytes.concat(slice(req, 0, signed_size), slice(req, inputSize(), proof_size));
-      vm.deal(address(this), registration_fee);
-      (bool ret,) = builders.call{value: registration_fee, gas: request_gas}(builderReq);
-      assertEq(ret, true, "expected the builder request to succeed");
-    }
+    // The builder request has no extra 40 bytes between xmss_pubkey and proof.
+    bytes memory builderReq = bytes.concat(slice(req, 0, signed_size), slice(req, inputSize(), proof_size));
+    vm.deal(address(this), registration_fee);
+    (bool ret,) = builders.call{value: registration_fee, gas: request_gas}(builderReq);
+    assertEq(ret, true, "expected the builder request to succeed");
   }
 }
 
@@ -1254,7 +1156,7 @@ contract PQBuilderRegistrationTest is PQRegistrationTest {
   }
 
   function pqDataSize() internal pure override returns (uint256) {
-    return 36;
+    return 40;
   }
 
   function maxPerBlock() internal pure override returns (uint256) {

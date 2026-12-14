@@ -54,18 +54,9 @@ build: $(GEAS)
 	# test helpers
 	mkdir -p bytecode/fake_expo_test
 	$(GEAS) -a -no-nl -o bytecode/fake_expo_test/main.hex src/common/fake_expo_test.eas
-	mkdir -p bytecode/leanxmss_test
-	$(GEAS) -a -no-nl -o bytecode/leanxmss_test/main.hex src/common/leanxmss_test.eas
-	mkdir -p bytecode/leanxmss_builder_test
-	$(GEAS) -a -no-nl -o bytecode/leanxmss_builder_test/main.hex src/common/leanxmss_builder_test.eas
-	mkdir -p bytecode/leanxmss_validator_test
-	$(GEAS) -a -no-nl -o bytecode/leanxmss_validator_test/main.hex src/common/leanxmss_validator_test.eas
-	mkdir -p bytecode/leanxmss_codeword_test
-	$(GEAS) -a -no-nl -o bytecode/leanxmss_codeword_test/main.hex src/common/leanxmss_codeword_test.eas
 
 checksums: build
 	shasum -a 256 -c checksums.txt
-	cd test/vectors/leanxmss && shasum -a 256 -c -q SHA256SUMS
 
 test: build checksums
 	forge test -vvv

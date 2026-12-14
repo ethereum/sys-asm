@@ -55,59 +55,21 @@ You can also use the `forge` tool directly, but be aware that tests rely on the
 bytecode created by `make build`, so you must recompile the contracts before running
 tests.
 
-## The EIP-8483 verifier
+## EIP-8483 PQ registration contracts
 
-The EIP-8483 contracts, `pq_validator_registrations` and
-`pq_builder_registrations`, take a leanXMSS signature with every request, as a
-proof of possession of the key it registers. They verify it with the code in
-`src/common/leanxmss.eas`, which both include. That code follows leanVM's
-leanXMSS at its release `bindings-v0.23.0-beta.3`: one XMSS tree of height 32,
-a public key of 36 bytes and a signature of 1894. It verifies a signature at
-any leaf of a key, and both contracts accept a proof of possession at any
-leaf.
+The EIP-8483 contracts, `pq_validator_registrations` (517 bytes runtime) and
+`pq_builder_registrations` (505 bytes runtime), take a 4-byte big-endian leaf
+index and a 2,260-byte leanXMSS signature with every request as a proof of
+possession of the 40-byte leanXMSS public key it registers. They verify the
+proof via `STATICCALL` to the standalone leanXMSS verifier maintained in
+[ethereum/lean-xmss][lean-xmss] (see `src/common/pq_pop.eas`). Both contracts
+charge a fixed fee of 0.0005 ETH per request, use storage slot 0 solely as the
+inhibitor flag, and leave slot 1 unused so the queue starts at slot 2.
 
-The verifier is 674 bytes of the runtime code of each contract, which is 1,089
-bytes for validators and 1,071 for builders. A verification is 103 hashes and
-takes about 18k gas. Both contracts charge a fixed fee of 0.0005 ETH per
-request, use storage slot 0 solely as the inhibitor flag, and leave slot 1
-unused so the queue starts at slot 2.
-
-The tests run the verifier through four wrappers in `src/common/`, as
-`fake_expo_test.eas` does for the fake exponential:
-
-- `leanxmss_test.eas` takes `key ++ message ++ signature` as calldata, returns
-  the word 1 when the signature verifies, and reverts otherwise.
-- `leanxmss_builder_test.eas` and `leanxmss_validator_test.eas` do the same
-  with the key and the signature at the calldata offsets of a request of each
-  contract, and in memory that isn't zero. They run every `verify` case at
-  those offsets and check that the verifier doesn't read or write past
-  `LeanXmssMemoryEnd`.
-- `leanxmss_codeword_test.eas` takes a hash, and returns the word 1 when its
-  first 18 bytes pass the verifier's check of the digest.
-
-To run an input through the first one with another EVM, such as geth's `evm`,
-put the calldata in hex in `input.hex` and run:
-
-```console
-$ evm run --codefile bytecode/leanxmss_test/main.hex --inputfile input.hex
-```
-
-The tests replay the vectors of [leanxmss-evm-verifier][lxev], copied to
-`test/vectors/leanxmss/`. They are 733 `verify` cases, of which 210 verify,
-and `leanxmss_pop.json`, with the proofs of possession and the other requests
-that the contract tests send. The `README.md` of the copy says what each file
-is. To update the copy from a checkout of that repository, run:
-
-```console
-$ ./scripts/pq_vectors.sh ../leanxmss-evm-verifier
-```
-
-The script checks the copy against its `SHA256SUMS` and records the commit it
-copied from in `test/vectors/COMMIT`. `make test` checks the sums again.
-
-A proof signs the chain id, and forge doesn't take a chain id that doesn't fit
-in 8 bytes. `scripts/pq_chain_id.sh` runs both contracts on a chain with such
-an id, with geth's `evm`, which it installs in `bin/`. CI doesn't run it.
+A proof signs the chain id as a 32-byte word, and forge doesn't take a chain id
+that doesn't fit in 8 bytes. `scripts/pq_chain_id.sh` runs both contracts on a
+chain with a 32-byte id using geth's `evm`, which it installs in `bin/`. CI
+doesn't run it.
 
 ```console
 $ ./scripts/pq_chain_id.sh
@@ -166,6 +128,6 @@ to the network.
 [7002]: https://eips.ethereum.org/EIPS/eip-7002
 [7251]: https://eips.ethereum.org/EIPS/eip-7251
 [foundry]: https://getfoundry.sh/
-[lxev]: https://github.com/ethereum/leanxmss-evm-verifier
+[lean-xmss]: https://github.com/ethereum/lean-xmss
 [forge]: https://github.com/foundry-rs/foundry/blob/master/forge
 [nm]: https://yamenmerhi.medium.com/nicks-method-ethereum-keyless-execution-168a6659479c

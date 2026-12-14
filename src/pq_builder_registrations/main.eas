@@ -2,20 +2,22 @@
 ;;; registrations of post-quantum material for builders.
 ;;;
 ;;; A caller (expected to be a builder's execution address) submits a 48-byte
-;;; builder public key, 36 bytes of post-quantum material and a 1894-byte
-;;; leanXMSS proof of possession. The contract charges a fee, checks the proof
-;;; and queues a record of
+;;; builder public key, 40 bytes of post-quantum material and a 2264-byte
+;;; leanXMSS proof of possession (4-byte big-endian leaf index ++ 2260-byte
+;;; signature). The contract charges a fee, checks the proof and queues a
+;;; record of
 ;;;
-;;;     source_address (20) ++ builder_pubkey (48) ++ pq_data (36)
+;;;     source_address (20) ++ builder_pubkey (48) ++ pq_data (40)
 ;;;
 ;;; and, when called by the system address at the end of a block, dequeues up
 ;;; to MAX_PER_BLOCK records and returns them concatenated. The consensus layer
 ;;; checks that source_address controls the builder.
 ;;;
-;;; pq_data is a leanXMSS public key, and the proof is a signature by that key
-;;; which binds it to the builder public key. This contract verifies the
-;;; signature with the code of common/leanxmss.eas and reverts unless it is
-;;; valid. The proof is neither stored nor logged.
+;;; pq_data is a leanXMSS public key (root (20) ++ P (20)), and the proof is a
+;;; signature by that key which binds it to the builder public key. This
+;;; contract verifies the signature via STATICCALL to the standalone leanXMSS
+;;; verifier (see common/pq_pop.eas) and reverts unless it returns true. The
+;;; proof is neither stored nor logged.
 ;;;
 ;;; The queue and storage layout of each item are identical to the EIP-7251
 ;;; consolidation request contract. The fee and the system call are those of
@@ -48,15 +50,14 @@
 
 #define MAX_PER_BLOCK = 1024
 
-#define INPUT_SIZE = 84    ; the size of (pubkey ++ pq_data)
-#define RECORD_SIZE = 104  ; the size of (address ++ pubkey ++ pq_data)
-#define SLOTS_PER_ITEM = 4 ; (addr, pk[0:32], pk[32:48]++data[0:16], data[16:36])
+#define INPUT_SIZE = 88    ; the size of (pubkey ++ pq_data)
+#define RECORD_SIZE = 108  ; the size of (address ++ pubkey ++ pq_data)
+#define SLOTS_PER_ITEM = 4 ; (addr, pk[0:32], pk[32:48]++data[0:16], data[16:40])
 
-;;; The proof of possession follows the input in calldata.
-#define PROOF_SIZE = 1894  ; the size of a leanXMSS signature
+#include "../common/pq_pop.eas"
+
+;;; The proof of possession (leaf_index ++ signature) follows the input in calldata.
 #define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; the size of (pubkey ++ pq_data ++ proof)
-
-#define XMSS_PUBKEY_OFFSET = 48 ; the leanXMSS public key is pq_data
 
 ;;; ----------------------------------------------------------------------------
 ;;; PROGRAM START --------------------------------------------------------------
@@ -106,10 +107,10 @@
 handle_input:
     ;; Write path. Request layout:
     ;;
-    ;;  +--------+---------+-------+
-    ;;  | pubkey | pq_data | proof |
-    ;;  +--------+---------+-------+
-    ;;      48        36      1894
+    ;;  +--------+---------+------------+-----------+
+    ;;  | pubkey | pq_data | leaf_index | signature |
+    ;;  +--------+---------+------------+-----------+
+    ;;      48        40          4          2260
 
     ;; Check that the value covers the fee.
     callvalue              ; [callvalue, req_fee]
@@ -119,10 +120,9 @@ handle_input:
     ;; Check the proof of possession before anything is written. It is a
     ;; leanXMSS signature at any leaf, by the key in pq_data. The message it
     ;; signs binds that key to the builder public key and to the chain: it is
-    ;; a hash over the chain id and the input, which is the first 84 bytes of
-    ;; the request, padded with four zero bytes to 36 bytes.
-    %ProofMessage          ; [msg_lo, msg_hi]
-    %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE, @revert) ; []
+    ;; a hash over the domain, chain id and the input (the first 88 bytes of
+    ;; the request), padded with eight zero bytes to 40 bytes.
+    %VerifyProofOfPossession(INPUT_SIZE, @revert) ; []
 
     ;; The request pays the fee and its proof is valid. Compute the base
     ;; storage slot of the new queue item.
@@ -157,15 +157,15 @@ handle_input:
     push 1                 ; [1, slot, ..]
     add                    ; [slot, ..]
 
-    ;; Slot 3: pq_data[16:36] ++ 12 zero bytes. The proof follows pq_data in
-    ;; calldata, so its first 12 bytes are shifted out.
+    ;; Slot 3: pq_data[16:40] ++ 8 zero bytes. The proof follows pq_data in
+    ;; calldata, so its first 8 bytes are shifted out.
     push 64                ; [64, slot, ..]
-    calldataload           ; [pq_data[16:36] ++ proof[0:12], slot, ..]
-    push 96                ; [96, pq_data[16:36] ++ proof[0:12], slot, ..]
-    shr                    ; [pq_data[16:36], slot, ..]
-    push 96                ; [96, pq_data[16:36], slot, ..]
-    shl                    ; [pq_data[16:36] ++ 0x00..00, slot, ..]
-    swap1                  ; [slot, pq_data[16:36] ++ 0x00..00, ..]
+    calldataload           ; [pq_data[16:40] ++ proof[0:8], slot, ..]
+    push 64                ; [64, pq_data[16:40] ++ proof[0:8], slot, ..]
+    shr                    ; [pq_data[16:40], slot, ..]
+    push 64                ; [64, pq_data[16:40], slot, ..]
+    shl                    ; [pq_data[16:40] ++ 0x00..00, slot, ..]
+    swap1                  ; [slot, pq_data[16:40] ++ 0x00..00, ..]
     sstore                 ; [..]
 
     ;; Assemble the log record: caller ++ input. This overwrites the start
@@ -204,7 +204,7 @@ handle_input:
 ;;;  +------+--------+---------+
 ;;;  | addr | pubkey | pq_data |
 ;;;  +------+--------+---------+
-;;;     20      48        36
+;;;     20      48        40
 ;;;
 ;;; Then update the inhibitor slot.
 
@@ -280,7 +280,7 @@ accum_loop:
     push 32                ; [32, offset, slotbase, ..]
     add                    ; [offset+32, slotbase, ..]
 
-    ;; mem[offset+84:offset+104] = pq_data[16:36]. The 12 trailing zero bytes
+    ;; mem[offset+84:offset+108] = pq_data[16:40]. The 8 trailing zero bytes
     ;; spill into the next record, which overwrites them, or past the returned
     ;; range.
     swap1                  ; [slotbase, offset, ..]
@@ -349,5 +349,3 @@ revert:                    ; [...]
     push 0                 ; [size]
     push 0                 ; [offset, size]
     revert                 ; []
-
-#include "../common/leanxmss.eas"

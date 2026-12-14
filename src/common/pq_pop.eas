@@ -1,0 +1,134 @@
+;;; Proof of possession verification for the EIP-8483 registration contracts.
+;;;
+;;; Both pq_validator_registrations and pq_builder_registrations call the
+;;; standalone leanXMSS verifier (ethereum/lean-xmss) via STATICCALL to verify
+;;; a signature over the registration proof-of-possession message.
+;;;
+;;; Verifier ABI:
+;;;   verify(bytes32 root, bytes32 P, uint32 e, bytes32 m0, bytes32 m1, bytes sig) -> bool
+;;;
+;;; Request calldata begins with bls_pubkey (48 bytes) ++ xmss_pubkey (40
+;;; bytes: root (20) ++ P (20)), and carries proof = BE_32(e) (4 bytes) ++
+;;; signature (2260 bytes) starting at proof_offset.
+
+;;; Placeholder until the canonical verifier deployment address is fixed.
+#define VERIFIER = .address(0x848300000000000000000000000000000000ffff)
+
+#define POP_DOMAIN = .keccak256("leanXMSS registration proof of possession v1")
+#define VERIFY_SELECTOR = .selector("verify(bytes32,bytes32,uint32,bytes32,bytes32,bytes)")
+
+#define SIGNED_SIZE = 88         ; bls_pubkey (48) ++ xmss_pubkey (40)
+#define LEAF_INDEX_SIZE = 4      ; uint32 big-endian leaf index
+#define SIG_SIZE = 2260          ; R (20) ++ 80 chain values (1600) ++ 32 siblings (640)
+#define PROOF_SIZE = LEAF_INDEX_SIZE + SIG_SIZE ; 2264 bytes
+
+;;; Standard ABI-padded calldata size:
+;;;   4 (selector) + 7 * 32 (head) + 2272 (2260-byte sig padded to 32 bytes) = 2500.
+#define VERIFIER_CALLDATA_SIZE = 2500
+
+;;; VerifyProofOfPossession computes the PoP message hash, ABI-encodes
+;;; verify(root, P, e, m0, 0, sig), STATICCALLs VERIFIER, and jumps to fail
+;;; unless the call succeeds and returns the 32-byte word 1.
+;;;
+;;; Assumes memory past 0x9b8 has not been written (the 12 trailing ABI padding
+;;; bytes at 0x9b8..0x9c4 are zero). Overwrites memory [0x00, 0x9b8).
+#define %VerifyProofOfPossession(proof_offset, fail) { ; []
+    ;; 1. Compute m0 = keccak256(POP_DOMAIN ++ uint256(chainid) ++ calldata[0:88]).
+    ;;    Input is 32 + 32 + 88 = 152 bytes at memory [0x00, 0x98).
+    push POP_DOMAIN          ; [domain]
+    push 0                   ; [0, domain]
+    mstore                   ; []
+    chainid                  ; [chainid]
+    push 32                  ; [32, chainid]
+    mstore                   ; []
+    push SIGNED_SIZE         ; [88]
+    push 0                   ; [0, 88]
+    push 64                  ; [64, 0, 88]
+    calldatacopy             ; []
+    push 152                 ; [152]
+    push 0                   ; [0, 152]
+    keccak256                ; [m0]
+
+    ;; 2. ABI-encode verify(root, P, e, m0, m1=0, sig) at memory [0x00, 0x9c4).
+    ;;    0x00..0x04: selector.
+    push VERIFY_SELECTOR     ; [sel, m0]
+    push 224                 ; [224, sel, m0]
+    shl                      ; [sel<<224, m0]
+    push 0                   ; [0, sel<<224, m0]
+    mstore                   ; [m0]
+
+    ;;    0x04..0x24: root = calldata[48:68] left-aligned (low 12 bytes zero).
+    ;;    calldataload(36) loads calldata[36:68]; shifting left 96 bits aligns
+    ;;    bytes 48..68 at the top of the word and zeros the low 12 bytes.
+    push 36                  ; [36, m0]
+    calldataload             ; [w, m0]
+    push 96                  ; [96, w, m0]
+    shl                      ; [root, m0]
+    push 0x04                ; [0x04, root, m0]
+    mstore                   ; [m0]
+
+    ;;    0x24..0x44: P = calldata[68:88] left-aligned (low 12 bytes zero).
+    push 56                  ; [56, m0]
+    calldataload             ; [w, m0]
+    push 96                  ; [96, w, m0]
+    shl                      ; [P, m0]
+    push 0x24                ; [0x24, P, m0]
+    mstore                   ; [m0]
+
+    ;;    0x44..0x64: e = uint32 big-endian at proof_offset (high 28 bytes zero).
+    push $proof_offset       ; [proof_offset, m0]
+    calldataload             ; [w, m0]
+    push 224                 ; [224, w, m0]
+    shr                      ; [e, m0]
+    push 0x44                ; [0x44, e, m0]
+    mstore                   ; [m0]
+
+    ;;    0x64..0x84: m0 (first 32 bytes of the 40-byte message).
+    push 0x64                ; [0x64, m0]
+    mstore                   ; []
+
+    ;;    0x84..0xa4: m1 = 0 (last 8 bytes of the 40-byte message, all zero).
+    push 0                   ; [0]
+    push 0x84                ; [0x84, 0]
+    mstore                   ; []
+
+    ;;    0xa4..0xc4: canonical dynamic offset for sig (0xc0).
+    push 0xc0                ; [0xc0]
+    push 0xa4                ; [0xa4, 0xc0]
+    mstore                   ; []
+
+    ;;    0xc4..0xe4: sig length (2260).
+    push SIG_SIZE            ; [2260]
+    push 0xc4                ; [0xc4, 2260]
+    mstore                   ; []
+
+    ;;    0xe4..0x9b8: 2260-byte signature copied directly from calldata.
+    ;;    Bytes 0x9b8..0x9c4 remain zero from fresh EVM memory.
+    push SIG_SIZE            ; [2260]
+    push $proof_offset + LEAF_INDEX_SIZE ; [sig_offset, 2260]
+    push 0xe4                ; [0xe4, sig_offset, 2260]
+    calldatacopy             ; []
+
+    ;; 3. STATICCALL VERIFIER and require success, returndatasize == 32, and
+    ;;    return word == 1. Checking returndatasize is mandatory because calling
+    ;;    an address without code succeeds and returns nothing.
+    push 32                  ; [ret_size]
+    push 0                   ; [ret_ost, ret_size]
+    push VERIFIER_CALLDATA_SIZE ; [in_size, ret_ost, ret_size]
+    push 0                   ; [in_ost, in_size, ret_ost, ret_size]
+    push VERIFIER            ; [verifier, in_ost, in_size, ret_ost, ret_size]
+    gas                      ; [gas, verifier, in_ost, in_size, ret_ost, ret_size]
+    staticcall               ; [success]
+    iszero                   ; [!success]
+    returndatasize           ; [rds, !success]
+    push 32                  ; [32, rds, !success]
+    xor                      ; [32 ^ rds, !success]
+    or                       ; [err]
+    push 0                   ; [0, err]
+    mload                    ; [result, err]
+    push 1                   ; [1, result, err]
+    xor                      ; [1 ^ result, err]
+    or                       ; [err]
+    push $fail               ; [fail, err]
+    jumpi                    ; []
+}

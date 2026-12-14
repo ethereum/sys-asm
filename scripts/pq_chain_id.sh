@@ -4,17 +4,19 @@
 #
 #     ./scripts/pq_chain_id.sh
 #
-# A proof of possession signs the chain id. The tests of
-# test/PQRegistration.t.sol can't run on a chain with an id of 2^64 or more,
-# since forge doesn't take one, and geth's `evm` does. leanxmss_pop.json has
-# two proofs for other chains: one for the chain 0x8102030405060708, and one
-# for the chain whose id has those 8 bytes after 24 more. This script runs each
-# contract on the second chain. The contract must accept the proof for that
-# chain, and reject the proof for the first one, which a contract that reads
-# the chain id on 8 bytes would accept.
+# A proof of possession signs the chain id as a 32-byte word (m0 in the
+# verifier ABI at calldata offset 0x64). The tests of test/PQRegistration.t.sol
+# can't run on a chain with an id of 2^64 or more, since forge doesn't take
+# one, and geth's `evm` does. This script runs each contract on a chain whose
+# 32-byte id ends with the 8-byte id `narrow`, with a minimal mock verifier at
+# VERIFIER that returns 1 iff m0 (calldataload(0x64)) matches an expected hash:
 #
-# It needs jq and bc. It runs the `evm` of the EVM variable, or else installs
-# geth's in bin/, which needs Go.
+#  - With expected_m0(wide), the contract must accept and queue the request.
+#  - With expected_m0(narrow), the contract must revert (catching any contract
+#    that truncates chainid to 8 bytes).
+#
+# It needs jq, bc, and cast (Foundry). It runs the `evm` of the EVM variable,
+# or else installs geth's in bin/, which needs Go.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -28,11 +30,27 @@ if [ -z "${EVM:-}" ]; then
   fi
 fi
 
-pop=test/vectors/leanxmss/leanxmss_pop.json
 sender=0x00000000000000000000000000000000000000f1
 # The address that `evm run` puts the code at.
 receiver=0x0000000000000000000000007265636569766572
+verifier=0x848300000000000000000000000000000000ffff
 tail_slot=0x0000000000000000000000000000000000000000000000000000000000000003
+
+# Two chain ids: narrow fits in 8 bytes; wide is 32 bytes ending with narrow.
+narrow=0000000000000000000000000000000000000000000000008102030405060708
+wide=112233445566778899aabbccddeeff0011223344556677888102030405060708
+
+# Deterministic request fields: bls_pubkey (48B), xmss_pubkey (40B), validator
+# unsigned pq_data (40B), leaf_index (4B BE), signature (2260B).
+bls_pubkey=101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+xmss_pubkey=1b5f349216cf183c285027570a3ffeb58c6d5d05ec4ba2c6857c8d574c2cc520df3fddd7df1cee71
+extra_pq=a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8
+leaf_index=a5c37e19
+sig=$(printf 'ab%.0s' $(seq 1 2260))
+
+pop_domain=$(cast keccak "leanXMSS registration proof of possession v1")
+m0_wide=$(cast keccak "0x${pop_domain#0x}${wide}${bls_pubkey}${xmss_pubkey}")
+m0_narrow=$(cast keccak "0x${pop_domain#0x}${narrow}${bls_pubkey}${xmss_pubkey}")
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -42,16 +60,14 @@ fail() {
   exit 1
 }
 
-# The two chain ids, as numbers in hex. The first has 8 bytes. The second has
-# more, and its last 8 are the first.
-narrow=$(jq -r '.otherChain[0].chainId' "$pop")
-wide=$(jq -r '.otherChain[1].chainId' "$pop")
-[ ${#narrow} -eq 18 ] && [ ${#wide} -gt 18 ] && [ "${wide: -16}" = "${narrow#0x}" ] ||
-  fail "unexpected chain ids in $pop"
+chain=$(echo "ibase=16; $(echo "$wide" | tr a-f A-F)" | BC_LINE_LENGTH=0 bc)
 
-# The genesis file gives the chain its id, as a number, and the sender the fee.
-chain=$(echo "ibase=16; $(echo "${wide#0x}" | tr a-f A-F)" | BC_LINE_LENGTH=0 bc)
-cat > "$tmp/genesis.json" <<EOF
+# Build minimal verifier bytecode:
+#   PUSH1 0x64; CALLDATALOAD; PUSH32 <expected_m0>; EQ; PUSH0; MSTORE; PUSH1 0x20; PUSH0; RETURN
+make_genesis() {
+  local expected_m0=${1#0x}
+  local verifier_code="0x6064357f${expected_m0}145f5260205ff3"
+  cat > "$tmp/genesis.json" <<EOF
 {
   "config": {
     "chainId": $chain,
@@ -65,26 +81,27 @@ cat > "$tmp/genesis.json" <<EOF
       "prague": { "target": 6, "max": 9, "baseFeeUpdateFraction": 5007716 }
     }
   },
-  "alloc": { "$sender": { "balance": "0xde0b6b3a7640000" } },
+  "alloc": {
+    "$sender": { "balance": "0xde0b6b3a7640000" },
+    "$verifier": { "balance": "0x0", "code": "$verifier_code" }
+  },
   "difficulty": "0x0",
   "gasLimit": "0x1c9c380"
 }
 EOF
+}
 
-# run sends the request of an entry of otherChain to a contract, with the fixed
-# registration fee (0.0005 ETH). The storage is empty, so the inhibitor slot is
-# zero and requests are accepted. It prints "registered" if the request is in
-# the queue, "reverted" if the call reverted and wrote nothing, and the output
-# of evm otherwise.
+# run sends a request to a contract with the fixed registration fee (0.0005 ETH)
+# against a mock verifier expecting `expected_m0`.
 run() {
-  local role=$1 entry=$2 data='.blsPubkey + .xmssPubkey[2:] + .signature[2:]'
+  local role=$1 expected_m0=$2
+  make_genesis "$expected_m0"
   if [ "$role" = validator ]; then
-    data='.blsPubkey + .xmssPubkey[2:] + .pqData[2:] + .signature[2:]'
+    printf '0x%s%s%s%s%s\n' "$bls_pubkey" "$xmss_pubkey" "$extra_pq" "$leaf_index" "$sig" > "$tmp/request.hex"
+  else
+    printf '0x%s%s%s%s\n' "$bls_pubkey" "$xmss_pubkey" "$leaf_index" "$sig" > "$tmp/request.hex"
   fi
-  jq -r ".otherChain[$entry] | $data" "$pop" > "$tmp/request.hex"
 
-  # evm prints the state after the call, and an error after it if the call
-  # failed.
   "$EVM" run --prestate "$tmp/genesis.json" \
     --codefile "bytecode/pq_${role}_registrations/main.hex" \
     --inputfile "$tmp/request.hex" --value 500000000000000 --sender "$sender" \
@@ -104,9 +121,9 @@ run() {
 }
 
 for role in validator builder; do
-  result=$(run "$role" 1)
-  [ "$result" = registered ] || fail "$role: the proof for the chain $wide: $result"
-  result=$(run "$role" 0)
-  [ "$result" = reverted ] || fail "$role: the proof for the chain $narrow: $result"
+  result=$(run "$role" "$m0_wide")
+  [ "$result" = registered ] || fail "$role: expected 32-byte chain id 0x$wide to register: $result"
+  result=$(run "$role" "$m0_narrow")
+  [ "$result" = reverted ] || fail "$role: expected truncated 8-byte chain id to revert: $result"
   echo "$role: ok"
 done
