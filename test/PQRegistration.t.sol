@@ -16,7 +16,7 @@ uint256 constant registration_fee = 0.0005 ether;
 // placeholder salt 42 (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 bytes32 constant verifier_salt = bytes32(uint256(42));
-address constant verifier_addr = 0x8bB88bB2150a99dAc04F1de58fEA34954DB4C42f;
+address constant verifier_addr = 0xEF9df76BFB80819dB58B480FD4bfE3B623E79ABF;
 
 uint256 constant pubkey_size = 48;
 uint256 constant xmss_pubkey_size = 40; // root (20) ++ P (20)
@@ -32,14 +32,14 @@ uint256 constant system_call_gas_limit = 30_000_000;
 uint256 constant request_gas = 30_000_000;
 
 bytes32 constant pop_domain = keccak256("leanXMSS registration proof of possession v1");
-bytes4 constant verify_selector = bytes4(keccak256("verify(bytes32,bytes32,uint32,bytes32,bytes32,bytes)"));
+bytes4 constant verify_selector = bytes4(keccak256("verify(bytes20,bytes20,uint32,bytes32,bytes8,bytes)"));
 
 // Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (761 bytes).
-bytes32 constant leanxmss_runtime_codehash = 0xe14fbce3317db9d83b12d11d9bc4d129132b2b84e300f72b01f2052891fbaa57;
+bytes32 constant leanxmss_runtime_codehash = 0x2a359a3cc911e527523a68d0e415219970a29ad71e015671ca789086827eb754;
 
 // MockLeanXmssVerifier stands in at verifier_addr for the queue/fee/interface
 // tests. Its fallback runs under STATICCALL, checks canonical ABI encoding of
-// verify(bytes32,bytes32,uint32,bytes32,bytes32,bytes), optionally verifies an
+// verify(bytes20,bytes20,uint32,bytes32,bytes8,bytes), optionally verifies an
 // exact expected calldata hash, and simulates return/error modes.
 contract MockLeanXmssVerifier {
   enum Mode {
@@ -97,7 +97,7 @@ contract MockLeanXmssVerifier {
     }
 
     // Validate canonical 2500-byte ABI payload for
-    // verify(bytes32 root, bytes32 P, uint32 e, bytes32 m0, bytes32 m1, bytes sig).
+    // verify(bytes20 root, bytes20 P, uint32 e, bytes32 m0, bytes8 m1, bytes sig).
     bool ok = msg.data.length == verifier_calldata_size && bytes4(msg.data[0:4]) == verify_selector;
     if (ok) {
       bytes32 root;
@@ -972,12 +972,12 @@ abstract contract PQRegistrationTest is Test {
   // the registration contract must send to verifier_addr for req on the current
   // chain.
   function expectedVerifierCalldata(bytes memory req) internal view returns (bytes memory) {
-    bytes32 root = bytes32(bytes20(slice(req, pubkey_size, 20)));
-    bytes32 P = bytes32(bytes20(slice(req, pubkey_size + 20, 20)));
+    bytes20 root = bytes20(slice(req, pubkey_size, 20));
+    bytes20 P = bytes20(slice(req, pubkey_size + 20, 20));
     uint32 e = uint32(bytes4(slice(req, inputSize(), leaf_index_size)));
     bytes32 m0 = keccak256(abi.encodePacked(pop_domain, vm.getChainId(), slice(req, 0, signed_size)));
     bytes memory sig = slice(req, inputSize() + leaf_index_size, sig_size);
-    return abi.encodeWithSelector(verify_selector, root, P, e, m0, bytes32(0), sig);
+    return abi.encodeWithSelector(verify_selector, root, P, e, m0, bytes8(0), sig);
   }
 
   // send calls the contract from the given address, with the given value. A

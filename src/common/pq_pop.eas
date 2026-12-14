@@ -5,7 +5,7 @@
 ;;; a signature over the registration proof-of-possession message.
 ;;;
 ;;; Verifier ABI:
-;;;   verify(bytes32 root, bytes32 P, uint32 e, bytes32 m0, bytes32 m1, bytes sig) -> bool
+;;;   verify(bytes20 root, bytes20 P, uint32 e, bytes32 m0, bytes8 m1, bytes sig) -> bool
 ;;;
 ;;; Request calldata begins with bls_pubkey (48 bytes) ++ xmss_pubkey (40
 ;;; bytes: root (20) ++ P (20)), and carries proof = BE_32(e) (4 bytes) ++
@@ -13,10 +13,10 @@
 
 ;;; EIP-7997 CREATE2 deployment address for vendor/lean-xmss/leanxmss_initcode.hex
 ;;; with placeholder salt 42 (see scripts/pq_verifier_addr.sh).
-#define VERIFIER = .address(0x8bb88bb2150a99dac04f1de58fea34954db4c42f)
+#define VERIFIER = .address(0xef9df76bfb80819db58b480fd4bfe3b623e79abf)
 
 #define POP_DOMAIN = .keccak256("leanXMSS registration proof of possession v1")
-#define VERIFY_SELECTOR = .selector("verify(bytes32,bytes32,uint32,bytes32,bytes32,bytes)")
+#define VERIFY_SELECTOR = .selector("verify(bytes20,bytes20,uint32,bytes32,bytes8,bytes)")
 
 #define SIGNED_SIZE = 88         ; bls_pubkey (48) ++ xmss_pubkey (40)
 #define LEAF_INDEX_SIZE = 4      ; uint32 big-endian leaf index
