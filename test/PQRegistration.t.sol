@@ -1064,7 +1064,7 @@ abstract contract PQRegistrationTest is Test {
   }
 
   // --------------------------------------------------------------------------
-  // real leanXMSS verifier smoke fixture (ethereum/lean-xmss PR #31) ---------
+  // real leanXMSS verifier smoke fixture (ethereum/lean-xmss) ----------------
   // --------------------------------------------------------------------------
 
   // deployRealVerifier deploys vendor/lean-xmss/leanxmss_initcode.hex via the
