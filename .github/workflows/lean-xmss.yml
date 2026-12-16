@@ -31,7 +31,7 @@ jobs:
           for file in leanxmss.hex leanxmss_initcode.hex; do
             url="https://raw.githubusercontent.com/ethereum/lean-xmss/${commit}/evm/bytecode/${file}"
             curl -fsSL "$url" -o "$tmp/$file"
-            if ! cmp -s bytecode/lean-xmss/$file" "$tmp/$file"; then
+            if ! cmp -s "bytecode/lean-xmss/$file" "$tmp/$file"; then
               echo "::error::bytecode/lean-xmss/$file does not match ethereum/lean-xmss@${commit} ($url)"
               exit 1
             fi
