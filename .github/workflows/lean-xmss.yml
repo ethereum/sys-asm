@@ -19,9 +19,9 @@ jobs:
       - name: Verify vendored lean-xmss bytecode matches COMMIT
         run: |
           set -euo pipefail
-          commit=$(tr -d ' \t\r\n' < vendor/lean-xmss/COMMIT)
+          commit=$(tr -d ' \t\r\n' < bytecode/lean-xmss/COMMIT)
           if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::vendor/lean-xmss/COMMIT must contain a full 40-char commit SHA (got: $commit)"
+            echo "::error::bytecode/lean-xmss/COMMIT must contain a full 40-char commit SHA (got: $commit)"
             exit 1
           fi
 
@@ -31,8 +31,8 @@ jobs:
           for file in leanxmss.hex leanxmss_initcode.hex; do
             url="https://raw.githubusercontent.com/ethereum/lean-xmss/${commit}/evm/bytecode/${file}"
             curl -fsSL "$url" -o "$tmp/$file"
-            if ! cmp -s "vendor/lean-xmss/$file" "$tmp/$file"; then
-              echo "::error::vendor/lean-xmss/$file does not match ethereum/lean-xmss@${commit} ($url)"
+            if ! cmp -s bytecode/lean-xmss/$file" "$tmp/$file"; then
+              echo "::error::bytecode/lean-xmss/$file does not match ethereum/lean-xmss@${commit} ($url)"
               exit 1
             fi
           done
