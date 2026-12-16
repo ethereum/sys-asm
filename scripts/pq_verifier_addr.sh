@@ -1,6 +1,6 @@
 #!/bin/bash
 # Computes the EIP-7997 CREATE2 deployment address for the vendored leanXMSS
-# verifier initcode (vendor/lean-xmss/leanxmss_initcode.hex) and a salt
+# verifier initcode (bytecode/lean-xmss/leanxmss_initcode.hex) and a salt
 # (default: 42).
 #
 # Usage:
@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 # EIP-7997 deterministic CREATE2 factory address (see src/factory/main.eas).
 FACTORY=0x4e59b44847b379578588920cA78FbF26c0B4956C
 DEFAULT_SALT=42
-DEFAULT_INITCODE=vendor/lean-xmss/leanxmss_initcode.hex
+DEFAULT_INITCODE=bytecode/lean-xmss/leanxmss_initcode.hex
 
 compute_addr() {
   local salt_input=$1 initcode_file=$2

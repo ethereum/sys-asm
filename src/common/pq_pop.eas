@@ -12,7 +12,7 @@
 ;;; (e (4, LE) ++ R (20) ++ 80 chain values (1600) ++ 32 siblings (640))
 ;;; starting at proof_offset.
 
-;;; EIP-7997 CREATE2 deployment address for vendor/lean-xmss/leanxmss_initcode.hex
+;;; EIP-7997 CREATE2 deployment address for bytecode/lean-xmss/leanxmss_initcode.hex
 ;;; with placeholder salt 42 (see scripts/pq_verifier_addr.sh).
 #define VERIFIER = .address(0x55a0529f56631235589839885be55f8a40f704f8)
 

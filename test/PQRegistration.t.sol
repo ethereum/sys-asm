@@ -12,7 +12,7 @@ uint256 constant unused_slot = 1;
 uint256 constant inhibitor = type(uint256).max;
 uint256 constant registration_fee = 0.0005 ether;
 
-// EIP-7997 CREATE2 address for vendor/lean-xmss/leanxmss_initcode.hex with
+// EIP-7997 CREATE2 address for bytecode/lean-xmss/leanxmss_initcode.hex with
 // placeholder salt 42 (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 bytes32 constant verifier_salt = bytes32(uint256(42));
@@ -156,7 +156,7 @@ contract MockLeanXmssVerifier {
 // Both contracts verify proofs of possession by STATICCALLing the standalone
 // leanXMSS verifier at verifier_addr. Most tests etch MockLeanXmssVerifier at
 // verifier_addr to verify the queue, fee, inhibitor, and exact STATICCALL ABI
-// contract; testRealVerifierSmoke deploys vendor/lean-xmss/leanxmss_initcode.hex
+// contract; testRealVerifierSmoke deploys bytecode/lean-xmss/leanxmss_initcode.hex
 // through the EIP-7997 factory with salt 42 and tests a real signed proof end
 // to end.
 abstract contract PQRegistrationTest is Test {
@@ -477,10 +477,10 @@ abstract contract PQRegistrationTest is Test {
     checkRejected(address(this), req, registration_fee, "inhibited queue");
   }
 
-  // testRealVerifierSmoke deploys vendor/lean-xmss/leanxmss_initcode.hex
+  // testRealVerifierSmoke deploys bytecode/lean-xmss/leanxmss_initcode.hex
   // through the EIP-7997 CREATE2 factory (bytecode/factory/main.hex) with
   // placeholder salt 42, verifies it lands at verifier_addr with runtime equal
-  // to vendor/lean-xmss/leanxmss.hex, and runs a real signed proof at leaf
+  // to bytecode/lean-xmss/leanxmss.hex, and runs a real signed proof at leaf
   // 0x04030201 (little-endian 0x01020304 inside the 2264-byte signature) end
   // to end, plus negative checks on mutated fields, big-endian leaf index, and
   // wrong chain id.
@@ -1106,16 +1106,16 @@ abstract contract PQRegistrationTest is Test {
   // real leanXMSS verifier smoke fixture (ethereum/lean-xmss) ----------------
   // --------------------------------------------------------------------------
 
-  // deployRealVerifier deploys vendor/lean-xmss/leanxmss_initcode.hex via the
+  // deployRealVerifier deploys bytecode/lean-xmss/leanxmss_initcode.hex via the
   // EIP-7997 CREATE2 factory (bytecode/factory/main.hex) with verifier_salt
   // and verifies the deployed address and runtime match verifier_addr and
-  // vendor/lean-xmss/leanxmss.hex.
+  // bytecode/lean-xmss/leanxmss.hex.
   function deployRealVerifier() internal {
     vm.etch(verifier_addr, "");
     vm.etch(eip7997_factory, readHex("bytecode/factory/main.hex"));
 
-    bytes memory initcode = readHex("vendor/lean-xmss/leanxmss_initcode.hex");
-    bytes memory expectedRuntime = readHex("vendor/lean-xmss/leanxmss.hex");
+    bytes memory initcode = readHex("bytecode/lean-xmss/leanxmss_initcode.hex");
+    bytes memory expectedRuntime = readHex("bytecode/lean-xmss/leanxmss.hex");
     assertEq(keccak256(expectedRuntime), leanxmss_runtime_codehash, "unexpected leanxmss bytecode hash");
 
     (bool ok, bytes memory ret) = eip7997_factory.call(bytes.concat(verifier_salt, initcode));
