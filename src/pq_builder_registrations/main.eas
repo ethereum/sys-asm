@@ -35,7 +35,7 @@
 ;;; CONSTANTS ------------------------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 
-#define SYSTEM_ADDR = .address(0xfffffffffffffffffffffffffffffffffffffffe)
+#define SYSTEM_ADDR = address(0xfffffffffffffffffffffffffffffffffffffffe)
 
 #define SLOT_INHIBITOR = 0
 ;; Slot 1 is unused so the queue starts at the same slot as in the other
