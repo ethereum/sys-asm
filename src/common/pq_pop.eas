@@ -14,10 +14,10 @@
 
 ;;; EIP-7997 CREATE2 deployment address for bytecode/lean-xmss/leanxmss_initcode.hex
 ;;; with placeholder salt 42 (see scripts/pq_verifier_addr.sh).
-#define VERIFIER = .address(0x55a0529f56631235589839885be55f8a40f704f8)
+#define VERIFIER = address(0x55a0529f56631235589839885be55f8a40f704f8)
 
-#define POP_DOMAIN = .keccak256("leanXMSS registration proof of possession v1")
-#define VERIFY_SELECTOR = .selector("verify(bytes20,bytes20,bytes32,bytes8,bytes)")
+#define POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1")
+#define VERIFY_SELECTOR = selector("verify(bytes20,bytes20,bytes32,bytes8,bytes)")
 
 #define SIGNED_SIZE = 88         ; bls_pubkey (48) ++ xmss_pubkey (40)
 #define PROOF_SIZE = 2264        ; e (4, LE) ++ R (20) ++ 80*20 ++ 32*20
