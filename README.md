@@ -97,6 +97,5 @@ to the network.
 [7002]: https://eips.ethereum.org/EIPS/eip-7002
 [7251]: https://eips.ethereum.org/EIPS/eip-7251
 [foundry]: https://getfoundry.sh/
-[lean-xmss]: https://github.com/ethereum/lean-xmss
 [forge]: https://github.com/foundry-rs/foundry/blob/master/forge
 [nm]: https://yamenmerhi.medium.com/nicks-method-ethereum-keyless-execution-168a6659479c
