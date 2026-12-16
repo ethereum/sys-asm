@@ -57,16 +57,22 @@ tests.
 
 ## EIP-8483 PQ registration contracts
 
-The EIP-8483 contracts, `pq_validator_registrations` (517 bytes runtime) and
-`pq_builder_registrations` (505 bytes runtime), take a 4-byte big-endian leaf
-index and a 2,260-byte leanXMSS signature with every request as a proof of
-possession of the 40-byte leanXMSS public key it registers. They verify the
-proof via `STATICCALL` to the standalone leanXMSS verifier maintained in
-[ethereum/lean-xmss][lean-xmss] (see `src/common/pq_pop.eas`). The verifier's
-runtime and initcode bytecodes are vendored verbatim under `vendor/lean-xmss/`
-with the source commit in `vendor/lean-xmss/COMMIT`. Both contracts charge a
-fixed fee of 0.0005 ETH per request, use storage slot 0 solely as the inhibitor
-flag, and leave slot 1 unused so the queue starts at slot 2.
+The EIP-8483 contracts, `pq_validator_registrations` (562 bytes runtime) and
+`pq_builder_registrations` (496 bytes runtime), take a 2,264-byte leanXMSS
+signature (starting with a 4-byte little-endian leaf index) with every
+registration request as a proof of possession of the 40-byte leanXMSS public
+key it registers. Validator registrations also include a 2-byte little-endian
+sweep threshold (2,394 bytes total; 150-byte queued records), and the validator
+contract also accepts 128-byte consolidations (a 48-byte validator public key,
+32 zero bytes, and a 48-byte target BLS public key, with no proof of possession
+and a zero sweep threshold). Registrations verify the proof via `STATICCALL` to
+the standalone
+leanXMSS verifier maintained in [ethereum/lean-xmss][lean-xmss] (see
+`src/common/pq_pop.eas`). The verifier's runtime and initcode bytecodes are
+vendored verbatim under `vendor/lean-xmss/` with the source commit in
+`vendor/lean-xmss/COMMIT`. Both contracts charge a fixed fee of 0.0005 ETH per
+request, use storage slot 0 solely as the inhibitor flag, and leave slot 1
+unused so the queue starts at slot 2.
 
 To compute or check the verifier's EIP-7997 `CREATE2` address (currently using
 placeholder salt `42`), run:

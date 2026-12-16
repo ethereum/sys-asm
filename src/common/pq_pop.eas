@@ -5,34 +5,33 @@
 ;;; a signature over the registration proof-of-possession message.
 ;;;
 ;;; Verifier ABI:
-;;;   verify(bytes20 root, bytes20 P, uint32 e, bytes32 m0, bytes8 m1, bytes sig) -> bool
+;;;   verify(bytes20 root, bytes20 P, bytes32 m0, bytes8 m1, bytes sig) -> bool
 ;;;
 ;;; Request calldata begins with bls_pubkey (48 bytes) ++ xmss_pubkey (40
-;;; bytes: root (20) ++ P (20)), and carries proof = BE_32(e) (4 bytes) ++
-;;; signature (2260 bytes) starting at proof_offset.
+;;; bytes: root (20) ++ P (20)), and carries the 2264-byte signature
+;;; (e (4, LE) ++ R (20) ++ 80 chain values (1600) ++ 32 siblings (640))
+;;; starting at proof_offset.
 
 ;;; EIP-7997 CREATE2 deployment address for vendor/lean-xmss/leanxmss_initcode.hex
 ;;; with placeholder salt 42 (see scripts/pq_verifier_addr.sh).
-#define VERIFIER = .address(0xef9df76bfb80819db58b480fd4bfe3b623e79abf)
+#define VERIFIER = .address(0x55a0529f56631235589839885be55f8a40f704f8)
 
 #define POP_DOMAIN = .keccak256("leanXMSS registration proof of possession v1")
-#define VERIFY_SELECTOR = .selector("verify(bytes20,bytes20,uint32,bytes32,bytes8,bytes)")
+#define VERIFY_SELECTOR = .selector("verify(bytes20,bytes20,bytes32,bytes8,bytes)")
 
 #define SIGNED_SIZE = 88         ; bls_pubkey (48) ++ xmss_pubkey (40)
-#define LEAF_INDEX_SIZE = 4      ; uint32 big-endian leaf index
-#define SIG_SIZE = 2260          ; R (20) ++ 80 chain values (1600) ++ 32 siblings (640)
-#define PROOF_SIZE = LEAF_INDEX_SIZE + SIG_SIZE ; 2264 bytes
+#define PROOF_SIZE = 2264        ; e (4, LE) ++ R (20) ++ 80*20 ++ 32*20
 
 ;;; Standard ABI-padded calldata size:
-;;;   4 (selector) + 7 * 32 (head) + 2272 (2260-byte sig padded to 32 bytes) = 2500.
-#define VERIFIER_CALLDATA_SIZE = 2500
+;;;   4 (selector) + 5 * 32 (head) + 32 (sig length) + 2272 (2264-byte sig padded to 32 bytes) = 2468.
+#define VERIFIER_CALLDATA_SIZE = 2468
 
 ;;; VerifyProofOfPossession computes the PoP message hash, ABI-encodes
-;;; verify(root, P, e, m0, 0, sig), STATICCALLs VERIFIER, and jumps to fail
+;;; verify(root, P, m0, 0, sig), STATICCALLs VERIFIER, and jumps to fail
 ;;; unless the call succeeds and returns the 32-byte word 1.
 ;;;
-;;; Assumes memory past 0x9b8 has not been written (the 12 trailing ABI padding
-;;; bytes at 0x9b8..0x9c4 are zero). Overwrites memory [0x00, 0x9b8).
+;;; Assumes memory past 0x99c has not been written (the 8 trailing ABI padding
+;;; bytes at 0x99c..0x9a4 are zero). Overwrites memory [0x00, 0x99c).
 #define %VerifyProofOfPossession(proof_offset, fail) { ; []
     ;; 1. Compute m0 = keccak256(POP_DOMAIN ++ uint256(chainid) ++ calldata[0:88]).
     ;;    Input is 32 + 32 + 88 = 152 bytes at memory [0x00, 0x98).
@@ -50,8 +49,8 @@
     push 0                   ; [0, 152]
     keccak256                ; [m0]
 
-    ;; 2. ABI-encode verify(root, P, e, m0, m1=0, sig) at memory [0x00, 0x9c4).
-    ;;    0x00..0x04: selector.
+    ;; 2. ABI-encode verify(root, P, m0, m1=0, sig) at memory [0x00, 0x9a4).
+    ;;    0x00..0x04: selector (0xfa09dd53).
     push VERIFY_SELECTOR     ; [sel, m0]
     push 224                 ; [224, sel, m0]
     shl                      ; [sel<<224, m0]
@@ -76,38 +75,30 @@
     push 0x24                ; [0x24, P, m0]
     mstore                   ; [m0]
 
-    ;;    0x44..0x64: e = uint32 big-endian at proof_offset (high 28 bytes zero).
-    push $proof_offset       ; [proof_offset, m0]
-    calldataload             ; [w, m0]
-    push 224                 ; [224, w, m0]
-    shr                      ; [e, m0]
-    push 0x44                ; [0x44, e, m0]
-    mstore                   ; [m0]
-
-    ;;    0x64..0x84: m0 (first 32 bytes of the 40-byte message).
-    push 0x64                ; [0x64, m0]
+    ;;    0x44..0x64: m0 (first 32 bytes of the 40-byte message).
+    push 0x44                ; [0x44, m0]
     mstore                   ; []
 
-    ;;    0x84..0xa4: m1 = 0 (last 8 bytes of the 40-byte message, all zero).
+    ;;    0x64..0x84: m1 = 0 (last 8 bytes of the 40-byte message, all zero).
     push 0                   ; [0]
-    push 0x84                ; [0x84, 0]
+    push 0x64                ; [0x64, 0]
     mstore                   ; []
 
-    ;;    0xa4..0xc4: canonical dynamic offset for sig (0xc0).
-    push 0xc0                ; [0xc0]
-    push 0xa4                ; [0xa4, 0xc0]
+    ;;    0x84..0xa4: canonical dynamic offset for sig (0xa0).
+    push 0xa0                ; [0xa0]
+    push 0x84                ; [0x84, 0xa0]
     mstore                   ; []
 
-    ;;    0xc4..0xe4: sig length (2260).
-    push SIG_SIZE            ; [2260]
-    push 0xc4                ; [0xc4, 2260]
+    ;;    0xa4..0xc4: sig length (2264).
+    push PROOF_SIZE          ; [2264]
+    push 0xa4                ; [0xa4, 2264]
     mstore                   ; []
 
-    ;;    0xe4..0x9b8: 2260-byte signature copied directly from calldata.
-    ;;    Bytes 0x9b8..0x9c4 remain zero from fresh EVM memory.
-    push SIG_SIZE            ; [2260]
-    push $proof_offset + LEAF_INDEX_SIZE ; [sig_offset, 2260]
-    push 0xe4                ; [0xe4, sig_offset, 2260]
+    ;;    0xc4..0x99c: 2264-byte signature copied directly from calldata.
+    ;;    Bytes 0x99c..0x9a4 remain zero from fresh EVM memory.
+    push PROOF_SIZE          ; [2264]
+    push $proof_offset       ; [proof_offset, 2264]
+    push 0xc4                ; [0xc4, proof_offset, 2264]
     calldatacopy             ; []
 
     ;; 3. STATICCALL VERIFIER and require success, returndatasize == 32, and

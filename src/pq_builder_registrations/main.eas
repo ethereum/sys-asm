@@ -3,7 +3,7 @@
 ;;;
 ;;; A caller (expected to be a builder's execution address) submits a 48-byte
 ;;; builder public key, 40 bytes of post-quantum material and a 2264-byte
-;;; leanXMSS proof of possession (4-byte big-endian leaf index ++ 2260-byte
+;;; leanXMSS proof of possession (4-byte little-endian leaf index ++ 2260-byte
 ;;; signature). The contract charges a fee, checks the proof and queues a
 ;;; record of
 ;;;
@@ -56,8 +56,8 @@
 
 #include "../common/pq_pop.eas"
 
-;;; The proof of possession (leaf_index ++ signature) follows the input in calldata.
-#define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; the size of (pubkey ++ pq_data ++ proof)
+;;; The 2264-byte proof of possession follows the input in calldata.
+#define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; the size of (pubkey ++ pq_data ++ signature)
 
 ;;; ----------------------------------------------------------------------------
 ;;; PROGRAM START --------------------------------------------------------------
@@ -107,10 +107,10 @@
 handle_input:
     ;; Write path. Request layout:
     ;;
-    ;;  +--------+---------+------------+-----------+
-    ;;  | pubkey | pq_data | leaf_index | signature |
-    ;;  +--------+---------+------------+-----------+
-    ;;      48        40          4          2260
+    ;;  +--------+---------+-----------+
+    ;;  | pubkey | pq_data | signature |
+    ;;  +--------+---------+-----------+
+    ;;      48        40        2264
 
     ;; Check that the value covers the fee.
     callvalue              ; [callvalue, req_fee]

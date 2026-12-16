@@ -5,11 +5,11 @@
 #     ./scripts/pq_chain_id.sh
 #
 # A proof of possession signs the chain id as a 32-byte word (m0 in the
-# verifier ABI at calldata offset 0x64). The tests of test/PQRegistration.t.sol
+# verifier ABI at calldata offset 0x44). The tests of test/PQRegistration.t.sol
 # can't run on a chain with an id of 2^64 or more, since forge doesn't take
 # one, and geth's `evm` does. This script runs each contract on a chain whose
 # 32-byte id ends with the 8-byte id `narrow`, with a minimal mock verifier at
-# VERIFIER that returns 1 iff m0 (calldataload(0x64)) matches an expected hash:
+# VERIFIER that returns 1 iff m0 (calldataload(0x44)) matches an expected hash:
 #
 #  - With expected_m0(wide), the contract must accept and queue the request.
 #  - With expected_m0(narrow), the contract must revert (catching any contract
@@ -33,7 +33,7 @@ fi
 sender=0x00000000000000000000000000000000000000f1
 # The address that `evm run` puts the code at.
 receiver=0x0000000000000000000000007265636569766572
-verifier=0xEF9df76BFB80819dB58B480FD4bfE3B623E79ABF
+verifier=0x55A0529f56631235589839885Be55f8a40f704f8
 tail_slot=0x0000000000000000000000000000000000000000000000000000000000000003
 
 # Two chain ids: narrow fits in 8 bytes; wide is 32 bytes ending with narrow.
@@ -41,12 +41,13 @@ narrow=0000000000000000000000000000000000000000000000008102030405060708
 wide=112233445566778899aabbccddeeff0011223344556677888102030405060708
 
 # Deterministic request fields: bls_pubkey (48B), xmss_pubkey (40B), validator
-# unsigned pq_data (40B), leaf_index (4B BE), signature (2260B).
+# unsigned pq_data (40B), sweep_threshold (2B LE), and 2264B signature starting
+# with 4-byte little-endian leaf index 0x04030201 (01020304).
 bls_pubkey=101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
-xmss_pubkey=1b5f349216cf183c285027570a3ffeb58c6d5d05ec4ba2c6857c8d574c2cc520df3fddd7df1cee71
+xmss_pubkey=27747c70e7c817209a95062a6d32649fd096246fe4de5f1c851cc185892ff7020b400977acb24670
 extra_pq=a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8
-leaf_index=a5c37e19
-sig=$(printf 'ab%.0s' $(seq 1 2260))
+sweep_threshold=3412
+sig="01020304$(printf 'ab%.0s' $(seq 1 2260))"
 
 pop_domain=$(cast keccak "leanXMSS registration proof of possession v1")
 m0_wide=$(cast keccak "0x${pop_domain#0x}${wide}${bls_pubkey}${xmss_pubkey}")
@@ -63,10 +64,10 @@ fail() {
 chain=$(echo "ibase=16; $(echo "$wide" | tr a-f A-F)" | BC_LINE_LENGTH=0 bc)
 
 # Build minimal verifier bytecode:
-#   PUSH1 0x64; CALLDATALOAD; PUSH32 <expected_m0>; EQ; PUSH0; MSTORE; PUSH1 0x20; PUSH0; RETURN
+#   PUSH1 0x44; CALLDATALOAD; PUSH32 <expected_m0>; EQ; PUSH0; MSTORE; PUSH1 0x20; PUSH0; RETURN
 make_genesis() {
   local expected_m0=${1#0x}
-  local verifier_code="0x6064357f${expected_m0}145f5260205ff3"
+  local verifier_code="0x6044357f${expected_m0}145f5260205ff3"
   cat > "$tmp/genesis.json" <<EOF
 {
   "config": {
@@ -97,9 +98,9 @@ run() {
   local role=$1 expected_m0=$2
   make_genesis "$expected_m0"
   if [ "$role" = validator ]; then
-    printf '0x%s%s%s%s%s\n' "$bls_pubkey" "$xmss_pubkey" "$extra_pq" "$leaf_index" "$sig" > "$tmp/request.hex"
+    printf '0x%s%s%s%s%s\n' "$bls_pubkey" "$xmss_pubkey" "$extra_pq" "$sweep_threshold" "$sig" > "$tmp/request.hex"
   else
-    printf '0x%s%s%s%s\n' "$bls_pubkey" "$xmss_pubkey" "$leaf_index" "$sig" > "$tmp/request.hex"
+    printf '0x%s%s%s\n' "$bls_pubkey" "$xmss_pubkey" "$sig" > "$tmp/request.hex"
   fi
 
   "$EVM" run --prestate "$tmp/genesis.json" \
