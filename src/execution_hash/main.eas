@@ -38,7 +38,7 @@
     calldatasize       ; [calldatasize, 32]
     sub                ; [calldatasize - 32]
 
-    ;; Jump to continue if length-check passed, otherwise revert.
+    ;; Revert if the length check failed, otherwise continue.
     jumpi @throw       ; []
 
     ;; Check if input is requesting a block hash greater than current block number
