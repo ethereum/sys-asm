@@ -25,12 +25,13 @@ abstract contract Test is StdTest {
   }
 
   // addFailedRequest submits a request to the system contract and expects it to
-  // fail.
+  // fail with no return data.
   function addFailedRequest(address from, bytes memory req, uint256 value) internal {
     vm.deal(from, value);
     vm.prank(from);
-    (bool ret,) = addr.call{value: value}(req);
+    (bool ret, bytes memory data) = addr.call{value: value}(req);
     assertEq(ret, false, "expected request to fail");
+    assertEq(data.length, 0, "expected no return data");
   }
 
   // load is a helper function to read a specific storage slot in the system

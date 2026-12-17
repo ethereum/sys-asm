@@ -1,0 +1,137 @@
+;;; Proof of possession verification for the EIP-8483 registration contracts.
+;;;
+;;; Both pq_validator_registrations and pq_builder_registrations call the
+;;; standalone leanXMSS verifier (ethereum/lean-xmss) via STATICCALL to verify
+;;; a signature over the registration proof-of-possession message.
+;;;
+;;; Verifier ABI:
+;;;   verify(bytes pk, bytes message, bytes sig) -> bool
+;;;
+;;; Request calldata begins with bls_pubkey (48 bytes) ++ xmss_pubkey (40
+;;; bytes: P (20) ++ root (20)), and carries the 2264-byte signature
+;;; (e (4, BE) ++ R (20) ++ 80 chain values (1600) ++ 32 siblings (640))
+;;; starting at proof_offset.
+
+;;; EIP-7997 CREATE2 deployment address for bytecode/lean-xmss/leanxmss_initcode.hex
+;;; with placeholder salt 42 (see scripts/pq_verifier_addr.sh).
+#define VERIFIER = address(0x9464a3560c62d1bc311ac0c5b83b9819a34d6ea1)
+
+#define POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1")
+#define VERIFY_SELECTOR = selector("verify(bytes,bytes,bytes)")
+
+#define BLS_PUBKEY_SIZE = 48
+#define XMSS_PUBKEY_SIZE = 40    ; P (20) ++ root (20)
+#define SIGNED_SIZE = 88         ; bls_pubkey (48) ++ xmss_pubkey (40)
+#define MSG_SIZE = 40            ; m0 (32) ++ 0x00 * 8
+#define PROOF_SIZE = 2264        ; e (4, BE) ++ R (20) ++ 80*20 ++ 32*20
+
+;;; Standard ABI-padded calldata size:
+;;;   4 (selector) + 3 * 32 (offsets) + (32 + 64) (pk) + (32 + 64) (message)
+;;;   + (32 + 2272) (sig) = 2596.
+#define VERIFIER_CALLDATA_SIZE = 2596
+
+;;; VerifyProofOfPossession computes the PoP message hash, ABI-encodes
+;;; verify(pk, message, sig), calls the VERIFIER.
+;;;
+;;; This leaves 0 on the stack if the signature is valid, and 1 otherwise.
+;;;
+;;; Assumes memory past 0x98 has not been written (pk padding at 0xac..0xc4,
+;;; m1 and message padding at 0x104..0x124, and sig padding at 0xa1c..0xa24
+;;; remain zero). Overwrites memory [0x00, 0xa1c).
+#define %VerifyProofOfPossession(proof_offset) { ; []
+    ;; 1. Compute m0 = keccak256(POP_DOMAIN ++ uint256(chainid) ++ calldata[0:88]).
+    ;;    Input is 32 + 32 + 88 = 152 bytes at memory [0x00, 0x98).
+    push POP_DOMAIN          ; [domain]
+    push 0                   ; [0, domain]
+    mstore                   ; []
+    chainid                  ; [chainid]
+    push 32                  ; [32, chainid]
+    mstore                   ; []
+    push SIGNED_SIZE         ; [88]
+    push 0                   ; [0, 88]
+    push 64                  ; [64, 0, 88]
+    calldatacopy             ; []
+    push 152                 ; [152]
+    push 0                   ; [0, 152]
+    keccak256                ; [m0]
+
+    ;; 2. ABI-encode verify(pk, message, sig) at memory [0x00, 0xa24).
+    ;;    0xe4..0x104: m0 (first 32 bytes of the 40-byte message).
+    ;;    Bytes 0x104..0x124 (m1 = 0 and 24-byte ABI padding) remain zero from
+    ;;    fresh EVM memory.
+    push 0xe4                ; [0xe4, m0]
+    mstore                   ; []
+
+    ;;    0x00..0x04: selector (0xde8f50a1).
+    push VERIFY_SELECTOR     ; [sel]
+    push 224                 ; [224, sel]
+    shl                      ; [sel<<224]
+    push 0                   ; [0, sel<<224]
+    mstore                   ; []
+
+    ;;    0x04..0x24: canonical dynamic offset for pk (0x60).
+    push 0x60                ; [0x60]
+    push 0x04                ; [0x04, 0x60]
+    mstore                   ; []
+
+    ;;    0x24..0x44: canonical dynamic offset for message (0xc0).
+    push 0xc0                ; [0xc0]
+    push 0x24                ; [0x24, 0xc0]
+    mstore                   ; []
+
+    ;;    0x44..0x64: canonical dynamic offset for sig (0x120).
+    push 0x120               ; [0x120]
+    push 0x44                ; [0x44, 0x120]
+    mstore                   ; []
+
+    ;;    0x64..0x84: pk length (40).
+    push XMSS_PUBKEY_SIZE    ; [40]
+    push 0x64                ; [0x64, 40]
+    mstore                   ; []
+
+    ;;    0x84..0xac: 40-byte pk copied from calldata[48:88] (overwrites dirty
+    ;;    step-1 bytes at 0x84..0x98; bytes 0xac..0xc4 remain zero from fresh
+    ;;    EVM memory).
+    push XMSS_PUBKEY_SIZE    ; [40]
+    push BLS_PUBKEY_SIZE     ; [48, 40]
+    push 0x84                ; [0x84, 48, 40]
+    calldatacopy             ; []
+
+    ;;    0xc4..0xe4: message length (40).
+    push MSG_SIZE            ; [40]
+    push 0xc4                ; [0xc4, 40]
+    mstore                   ; []
+
+    ;;    0x124..0x144: sig length (2264).
+    push PROOF_SIZE          ; [2264]
+    push 0x124               ; [0x124, 2264]
+    mstore                   ; []
+
+    ;;    0x144..0xa1c: 2264-byte signature copied directly from calldata.
+    ;;    Bytes 0xa1c..0xa24 remain zero from fresh EVM memory.
+    push PROOF_SIZE          ; [2264]
+    push $proof_offset       ; [proof_offset, 2264]
+    push 0x144               ; [0x144, proof_offset, 2264]
+    calldatacopy             ; []
+
+    ;; 3. STATICCALL VERIFIER and require success, returndatasize == 32, and
+    ;;    return word == 1. Checking returndatasize is mandatory because calling
+    ;;    an address without code succeeds and returns nothing.
+    push 32                  ; [ret_size]
+    push 0                   ; [ret_ost, ret_size]
+    push VERIFIER_CALLDATA_SIZE ; [in_size, ret_ost, ret_size]
+    push 0                   ; [in_ost, in_size, ret_ost, ret_size]
+    push VERIFIER            ; [verifier, in_ost, in_size, ret_ost, ret_size]
+    gas                      ; [gas, verifier, in_ost, in_size, ret_ost, ret_size]
+    staticcall               ; [success]
+    iszero                   ; [!success]
+    returndatasize           ; [rds, !success]
+    push 32                  ; [32, rds, !success]
+    xor                      ; [32 ^ rds, !success]
+    or                       ; [err]
+    push 0                   ; [0, err]
+    mload                    ; [result, err]
+    push 1                   ; [1, result, err]
+    xor                      ; [1 ^ result, err]
+    or                       ; [err]
+}

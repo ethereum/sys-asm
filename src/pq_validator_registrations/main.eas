@@ -1,0 +1,430 @@
+;;; This is an implementation of EIP-8483's contract handling EL triggered
+;;; registrations of post-quantum material and consolidations for validators.
+;;;
+;;; A caller (expected to be the execution address in a validator's withdrawal
+;;; credentials) submits either:
+;;;
+;;;   - A 2394-byte registration: a 48-byte validator public key, 80 bytes of
+;;;     post-quantum material (whose first 32 bytes are not all zero), a 2-byte
+;;;     little-endian sweep threshold, and a 2264-byte leanXMSS signature.
+;;;     The first 40 bytes of pq_data are the leanXMSS public key (P (20) ++
+;;;     root (20)), and the signature is a proof of possession binding that key
+;;;     to validator_pubkey and chainid. The contract verifies it via
+;;;     STATICCALL to the standalone leanXMSS verifier (see common/pq_pop.eas)
+;;;     and reverts unless it returns true. The signature is neither stored nor
+;;;     logged.
+;;;
+;;;   - A 128-byte consolidation: a 48-byte validator public key and 80 bytes
+;;;     of pq_data starting with 32 zero bytes followed by a 48-byte target
+;;;     validator BLS public key. It carries no sweep threshold (stored and
+;;;     logged as 0x0000) and requires no proof of possession.
+;;;
+;;; Either path charges the fixed FEE, queues a 150-byte record of
+;;;
+;;;     source_address (20) ++ validator_pubkey (48) ++ pq_data (80) ++ sweep_threshold (2)
+;;;
+;;; emits that 150-byte record as LOG0, and, when called by the system address
+;;; at the end of a block, dequeues up to MAX_PER_BLOCK records and returns
+;;; them concatenated. The consensus layer checks that source_address controls
+;;; the validator (and ignores self-consolidations).
+;;;
+;;; The queue follows the EIP-7251 consolidation request contract, with five
+;;; storage slots per item: sweep_threshold shares slot 0 with source_address.
+;;; There is no fee controller: every request pays the fixed FEE, before and
+;;; after the fork that starts the system call. Storage slot 1 is unused so the
+;;; queue starts at the same slot as in the other request contracts. As in
+;;; EIP-8282, a system call with non-empty calldata disables the queue by
+;;; storing INHIBITOR in slot 0, and a system call with empty calldata stores
+;;; zero to enable it.
+
+#pragma target "prague"
+
+;;; ----------------------------------------------------------------------------
+;;; CONSTANTS ------------------------------------------------------------------
+;;; ----------------------------------------------------------------------------
+
+#define SYSTEM_ADDR = address(0xfffffffffffffffffffffffffffffffffffffffe)
+
+#define SLOT_INHIBITOR = 0
+;; Slot 1 is unused so the queue starts at the same slot as in the other
+;; request contracts.
+#define QUEUE_HEAD = 2
+#define QUEUE_TAIL = 3
+#define QUEUE_OFFSET = 4
+
+#define INHIBITOR = (1 << 256) - 1 ; the queue is disabled, requests revert
+
+#define FEE = 500000000000000 ; 0.0005 ETH
+
+#define MAX_PER_BLOCK = 1024
+
+#define CONSOLIDATION_SIZE = 128 ; pubkey (48) ++ pq_data (80)
+#define INPUT_SIZE = 130         ; pubkey (48) ++ pq_data (80) ++ sweep_threshold (2)
+#define RECORD_SIZE = 150        ; address (20) ++ pubkey (48) ++ pq_data (80) ++ sweep_threshold (2)
+#define SLOTS_PER_ITEM = 5       ; (sweep++0^10++addr, pk[0:32], pk[32:48]++data[0:16], data[16:48], data[48:80])
+
+#include "../common/pq_pop.eas"
+
+;;; The 2264-byte proof of possession follows sweep_threshold in a registration.
+#define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; 2394 bytes
+
+;;; ----------------------------------------------------------------------------
+;;; PROGRAM START --------------------------------------------------------------
+;;; ----------------------------------------------------------------------------
+
+    ;; Dispatch to the system subroutine if called by the system address.
+    caller                 ; [caller]
+    push SYSTEM_ADDR       ; [sysaddr, caller]
+    eq                     ; [sysaddr == caller]
+    jumpi @read_requests   ; []
+
+;;; ----------------------------------------------------------------------------
+;;; USER SUBROUTINE ------------------------------------------------------------
+;;; ----------------------------------------------------------------------------
+
+    ;; Revert while the queue is disabled.
+    push SLOT_INHIBITOR    ; [inhibitor_slot]
+    sload                  ; [inhibitor]
+    push INHIBITOR         ; [INHIBITOR, inhibitor]
+    eq                     ; [INHIBITOR == inhibitor]
+    jumpi @revert          ; []
+
+    ;; Fixed fee for every request.
+    push FEE               ; [req_fee]
+
+    ;; Dispatch on calldatasize: 2394 = registration, 128 = consolidation,
+    ;; 0 = fee getter, anything else reverts.
+    calldatasize           ; [calldatasize, req_fee]
+    push REQUEST_SIZE      ; [REQUEST_SIZE, calldatasize, req_fee]
+    eq                     ; [REQUEST_SIZE == calldatasize, req_fee]
+    jumpi @handle_registration ; [req_fee]
+
+    calldatasize           ; [calldatasize, req_fee]
+    push CONSOLIDATION_SIZE ; [CONSOLIDATION_SIZE, calldatasize, req_fee]
+    eq                     ; [CONSOLIDATION_SIZE == calldatasize, req_fee]
+    jumpi @handle_consolidation ; [req_fee]
+
+    ;; Otherwise calldatasize must be zero (fee getter).
+    calldatasize           ; [calldatasize, req_fee]
+    jumpi @revert          ; [req_fee]
+
+    ;; Reject any value on the read path to prevent lost funds.
+    callvalue              ; [value, req_fee]
+    jumpi @revert          ; [req_fee]
+
+    ;; Return req_fee.
+    push 0                 ; [0, req_fee]
+    mstore                 ; []
+    push 32                ; [32]
+    push 0                 ; [0, 32]
+    return                 ; []
+
+handle_registration:
+    ;; Registration write path (2394 bytes):
+    ;;
+    ;;  +--------+---------+-----------------+-----------+
+    ;;  | pubkey | pq_data | sweep_threshold | signature |
+    ;;  +--------+---------+-----------------+-----------+
+    ;;      48        80             2            2264
+
+    ;; Check that the value covers the fee.
+    callvalue              ; [callvalue, req_fee]
+    lt                     ; [callvalue < req_fee]
+    jumpi @revert          ; []
+
+    ;; 32 zero bytes at pq_data[0:32] mark a consolidation and are forbidden
+    ;; on the registration path.
+    push 48                ; [48]
+    calldataload           ; [pq_data[0:32]]
+    iszero                 ; [pq_data[0:32] == 0]
+    jumpi @revert          ; []
+
+    ;; Check the proof of possession before anything is written. It is a
+    ;; leanXMSS signature at any leaf, by the key in pq_data[0:40]. The message
+    ;; it signs binds that key to validator_pubkey and to the chain: it is a
+    ;; hash over the domain, chain id and calldata[0:88], padded with eight
+    ;; zero bytes to 40 bytes. The proof does not sign pq_data[40:80] or
+    ;; sweep_threshold.
+    %VerifyProofOfPossession(INPUT_SIZE) ; [err]
+    jumpi @revert          ; []
+
+    ;; Load sweep_threshold (calldata[128:130]) into the top 2 bytes of a word
+    ;; (bits 240..255), zeroing the signature bytes that follow it.
+    push 128               ; [128]
+    calldataload           ; [w]
+    push 240               ; [240, w]
+    shr                    ; [sweep_threshold]
+    push 240               ; [240, sweep_threshold]
+    shl                    ; [sweep_threshold_hi]
+    jump @enqueue          ; [sweep_threshold_hi]
+
+handle_consolidation:
+    ;; Consolidation write path (128 bytes):
+    ;;
+    ;;  +--------+-------------+---------------+
+    ;;  | pubkey | 0x00 * 32   | target_pubkey |
+    ;;  +--------+-------------+---------------+
+    ;;      48         32              48
+
+    ;; Check that the value covers the fee.
+    callvalue              ; [callvalue, req_fee]
+    lt                     ; [callvalue < req_fee]
+    jumpi @revert          ; []
+
+    ;; Require pq_data[0:32] == 0x00 * 32 (consolidation prefix). No PoP check
+    ;; is performed, and target_pubkey == validator_pubkey is not rejected here.
+    push 48                ; [48]
+    calldataload           ; [pq_data[0:32]]
+    jumpi @revert          ; []
+
+    ;; Consolidations record sweep_threshold = 0x0000.
+    push 0                 ; [sweep_threshold_hi]
+
+enqueue:                   ; [sweep_threshold_hi]
+    ;; Compute the base storage slot of the new queue item.
+    push QUEUE_TAIL        ; [tail_idx_slot, sweep_threshold_hi]
+    sload                  ; [tail_idx, sweep_threshold_hi]
+    dup1                   ; [tail_idx, tail_idx, sweep_threshold_hi]
+    push SLOTS_PER_ITEM    ; [slots, tail_idx, tail_idx, sweep_threshold_hi]
+    mul                    ; [slots*tail_idx, tail_idx, sweep_threshold_hi]
+    push QUEUE_OFFSET      ; [offset, slots*tail_idx, tail_idx, sweep_threshold_hi]
+    add                    ; [slot, tail_idx, sweep_threshold_hi]
+
+    ;; Slot 0: sweep_threshold (2B) ++ 0x00 * 10 ++ source address (20B).
+    swap2                  ; [sweep_threshold_hi, tail_idx, slot]
+    caller                 ; [caller, sweep_threshold_hi, tail_idx, slot]
+    or                     ; [first_slot, tail_idx, slot]
+    dup3                   ; [slot, first_slot, tail_idx, slot]
+    sstore                 ; [tail_idx, slot]
+    swap1                  ; [slot, tail_idx]
+    push 1                 ; [1, slot, tail_idx]
+    add                    ; [slot, tail_idx]
+
+    ;; Slot 1: pubkey[0:32].
+    push 0                 ; [0, slot, ..]
+    calldataload           ; [pubkey[0:32], slot, ..]
+    dup2                   ; [slot, pubkey[0:32], slot, ..]
+    sstore                 ; [slot, ..]
+    push 1                 ; [1, slot, ..]
+    add                    ; [slot, ..]
+
+    ;; Slot 2: pubkey[32:48] ++ pq_data[0:16].
+    push 32                ; [32, slot, ..]
+    calldataload           ; [pubkey[32:48] ++ pq_data[0:16], slot, ..]
+    dup2                   ; [slot, pubkey[32:48] ++ pq_data[0:16], slot, ..]
+    sstore                 ; [slot, ..]
+    push 1                 ; [1, slot, ..]
+    add                    ; [slot, ..]
+
+    ;; Slot 3: pq_data[16:48].
+    push 64                ; [64, slot, ..]
+    calldataload           ; [pq_data[16:48], slot, ..]
+    dup2                   ; [slot, pq_data[16:48], slot, ..]
+    sstore                 ; [slot, ..]
+    push 1                 ; [1, slot, ..]
+    add                    ; [slot, ..]
+
+    ;; Slot 4: pq_data[48:80] (exact 32 bytes on both registration and consolidation).
+    push 96                ; [96, slot, ..]
+    calldataload           ; [pq_data[48:80], slot, ..]
+    swap1                  ; [slot, pq_data[48:80], ..]
+    sstore                 ; [tail_idx]
+
+    ;; Assemble the 150-byte log record: caller ++ pubkey ++ pq_data ++ sweep_threshold.
+    ;; On consolidations (calldatasize == 128), calldatacopy zero-pads bytes
+    ;; 128..130, placing 0x0000 as sweep_threshold. On registrations, this
+    ;; overwrites the start of the memory used for the verifier call.
+    caller                 ; [caller, tail_idx]
+    push 96                ; [96, caller, tail_idx]
+    shl                    ; [caller<<96, tail_idx]
+    push 0                 ; [0, caller<<96, tail_idx]
+    mstore                 ; [tail_idx]
+    push INPUT_SIZE        ; [130, tail_idx]
+    push 0                 ; [0, 130, tail_idx]
+    push 20                ; [20, 0, 130, tail_idx]
+    calldatacopy           ; [tail_idx]
+
+    ;; Log the record.
+    push RECORD_SIZE       ; [150, tail_idx]
+    push 0                 ; [0, 150, tail_idx]
+    log0                   ; [tail_idx]
+
+    ;; Advance the queue tail.
+    push 1                 ; [1, tail_idx]
+    add                    ; [tail_idx+1]
+    push QUEUE_TAIL        ; [tail_idx_slot, tail_idx+1]
+    sstore                 ; []
+
+    stop
+
+;;; ----------------------------------------------------------------------------
+;;; SYSTEM SUBROUTINE ----------------------------------------------------------
+;;; ----------------------------------------------------------------------------
+;;;
+;;; Dequeue up to MAX_PER_BLOCK records and return them as a contiguous byte
+;;; array of RECORD_SIZE byte records:
+;;;
+;;;  +------+--------+---------+-----------------+
+;;;  | addr | pubkey | pq_data | sweep_threshold |
+;;;  +------+--------+---------+-----------------+
+;;;     20      48        80            2
+;;;
+;;; Then update the inhibitor slot.
+
+read_requests:
+    ;; count = tail - head
+    push QUEUE_TAIL        ; [tail_idx_slot]
+    sload                  ; [tail_idx]
+    push QUEUE_HEAD        ; [head_idx_slot, tail_idx]
+    sload                  ; [head_idx, tail_idx]
+    dup1                   ; [head_idx, head_idx, tail_idx]
+    dup3                   ; [tail_idx, head_idx, head_idx, tail_idx]
+    sub                    ; [count, head_idx, tail_idx]
+
+    ;; count = min(count, MAX_PER_BLOCK)
+    dup1                   ; [count, count, head_idx, tail_idx]
+    push MAX_PER_BLOCK     ; [max, count, count, head_idx, tail_idx]
+    gt                     ; [max > count, count, head_idx, tail_idx]
+    jumpi @begin_loop      ; [count, head_idx, tail_idx]
+    pop                    ; [head_idx, tail_idx]
+    push MAX_PER_BLOCK     ; [count, head_idx, tail_idx]
+
+begin_loop:
+    push 0                 ; [i, count, head_idx, tail_idx]
+
+accum_loop:
+    ;; Exit when i == count.
+    dup2                   ; [count, i, count, head_idx, tail_idx]
+    dup2                   ; [i, count, i, count, head_idx, tail_idx]
+    eq                     ; [i == count, i, count, head_idx, tail_idx]
+    jumpi @update_head     ; [i, count, head_idx, tail_idx]
+
+    ;; slotbase = QUEUE_OFFSET + (head_idx + i) * SLOTS_PER_ITEM
+    dup3                   ; [head_idx, i, ..]
+    dup2                   ; [i, head_idx, i, ..]
+    add                    ; [i+head_idx, i, ..]
+    push SLOTS_PER_ITEM    ; [5, i+head_idx, i, ..]
+    mul                    ; [5*(i+head_idx), i, ..]
+    push QUEUE_OFFSET      ; [offset, 5*(i+head_idx), i, ..]
+    add                    ; [slotbase, i, ..]
+
+    ;; offset = i * RECORD_SIZE
+    dup2                   ; [i, slotbase, i, ..]
+    push RECORD_SIZE       ; [150, i, slotbase, i, ..]
+    mul                    ; [offset, slotbase, i, ..]
+
+    ;; First slot holds sweep_threshold (2B) ++ 0x00 * 10 ++ addr (20B).
+    ;; Write addr at mem[offset:offset+20] and sweep_threshold at
+    ;; mem[offset+148:offset+150] (its 30 trailing bytes spill into the next
+    ;; record, which overwrites them, or past the returned range).
+    dup2                   ; [slotbase, offset, slotbase, ..]
+    sload                  ; [first, offset, slotbase, ..]
+    dup1                   ; [first, first, offset, slotbase, ..]
+    push 96                ; [96, first, first, offset, slotbase, ..]
+    shl                    ; [addr<<96, first, offset, slotbase, ..]
+    dup3                   ; [offset, addr<<96, first, offset, slotbase, ..]
+    mstore                 ; [first, offset, slotbase, ..]
+    dup2                   ; [offset, first, offset, slotbase, ..]
+    push 148               ; [148, offset, first, offset, slotbase, ..]
+    add                    ; [offset+148, first, offset, slotbase, ..]
+    mstore                 ; [offset, slotbase, ..]
+    push 20                ; [20, offset, slotbase, ..]
+    add                    ; [offset+20, slotbase, ..]
+
+    ;; mem[offset+20:offset+52] = pubkey[0:32]
+    dup2                   ; [slotbase, offset, slotbase, ..]
+    push 1                 ; [1, slotbase, offset, slotbase, ..]
+    add                    ; [slot, offset, slotbase, ..]
+    sload                  ; [pk1, offset, slotbase, ..]
+    dup2                   ; [offset, pk1, offset, slotbase, ..]
+    mstore                 ; [offset, slotbase, ..]
+    push 32                ; [32, offset, slotbase, ..]
+    add                    ; [offset+32, slotbase, ..]
+
+    ;; mem[offset+52:offset+84] = pubkey[32:48] ++ pq_data[0:16]
+    dup2                   ; [slotbase, offset, slotbase, ..]
+    push 2                 ; [2, slotbase, offset, slotbase, ..]
+    add                    ; [slot, offset, slotbase, ..]
+    sload                  ; [pk2_d1, offset, slotbase, ..]
+    dup2                   ; [offset, pk2_d1, offset, slotbase, ..]
+    mstore                 ; [offset, slotbase, ..]
+    push 32                ; [32, offset, slotbase, ..]
+    add                    ; [offset+32, slotbase, ..]
+
+    ;; mem[offset+84:offset+116] = pq_data[16:48]
+    dup2                   ; [slotbase, offset, slotbase, ..]
+    push 3                 ; [3, slotbase, offset, slotbase, ..]
+    add                    ; [slot, offset, slotbase, ..]
+    sload                  ; [d2, offset, slotbase, ..]
+    dup2                   ; [offset, d2, offset, slotbase, ..]
+    mstore                 ; [offset, slotbase, ..]
+    push 32                ; [32, offset, slotbase, ..]
+    add                    ; [offset+32, slotbase, ..]
+
+    ;; mem[offset+116:offset+148] = pq_data[48:80] (does not overwrite offset+148)
+    swap1                  ; [slotbase, offset, ..]
+    push 4                 ; [4, slotbase, offset, ..]
+    add                    ; [slot, offset, ..]
+    sload                  ; [d3, offset, ..]
+    swap1                  ; [offset, d3, ..]
+    mstore                 ; [i, count, head_idx, tail_idx]
+
+    ;; i += 1
+    push 1                 ; [1, i, ..]
+    add                    ; [i+1, ..]
+    jump @accum_loop       ; [i, count, head_idx, tail_idx]
+
+update_head:               ; [i, count, head_idx, tail_idx]
+    ;; End of loop, so i == count. The count read is added to the head index,
+    ;; and the i that stays on the stack is the count.
+    swap2                  ; [head_idx, count, i, tail_idx]
+    add                    ; [new_head_idx, count, tail_idx]
+
+    ;; If the queue is now empty, reset head and tail.
+    dup1                   ; [new_head_idx, new_head_idx, count, tail_idx]
+    swap3                  ; [tail_idx, new_head_idx, count, new_head_idx]
+    eq                     ; [new_head_idx == tail_idx, count, new_head_idx]
+    jumpi @reset_queue     ; [count, new_head_idx]
+
+    ;; Otherwise store the new head.
+    swap1                  ; [new_head_idx, count]
+    push QUEUE_HEAD        ; [head_idx_slot, new_head_idx, count]
+    sstore                 ; [count]
+    jump @update_inhibitor ; [count]
+
+reset_queue:
+    swap1                  ; [new_head_idx, count]
+    pop                    ; [count]
+    push 0                 ; [0, count]
+    push QUEUE_HEAD        ; [head_slot, 0, count]
+    sstore                 ; [count]
+    push 0                 ; [0, count]
+    push QUEUE_TAIL        ; [tail_slot, 0, count]
+    sstore                 ; [count]
+
+update_inhibitor:
+    ;; If the system call receives any input, disable the queue by storing
+    ;; INHIBITOR into the inhibitor slot; otherwise store zero to enable it.
+    calldatasize           ; [calldatasize, count]
+    jumpi @set_inhibitor   ; [count]
+
+    push 0                 ; [0, count]
+    jump @store_inhibitor  ; [0, count]
+
+set_inhibitor:             ; [count]
+    push INHIBITOR         ; [inhibitor, count]
+
+store_inhibitor:           ; [inhibitor, count]
+    push SLOT_INHIBITOR    ; [inhibitor_slot, inhibitor, count]
+    sstore                 ; [count]
+
+    ;; Return count * RECORD_SIZE bytes.
+    push RECORD_SIZE       ; [record_size, count]
+    mul                    ; [size]
+    push 0                 ; [0, size]
+    return                 ; []
+
+revert:                    ; [...]
+    push 0                 ; [size]
+    push 0                 ; [offset, size]
+    revert                 ; []
