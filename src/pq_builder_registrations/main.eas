@@ -122,7 +122,8 @@ handle_input:
     ;; signs binds that key to the builder public key and to the chain: it is
     ;; a hash over the domain, chain id and the input (the first 88 bytes of
     ;; the request), padded with eight zero bytes to 40 bytes.
-    %VerifyProofOfPossession(INPUT_SIZE, @revert) ; []
+    %VerifyProofOfPossession(INPUT_SIZE) ; [err]
+    jumpi @revert          ; []
 
     ;; The request pays the fee and its proof is valid. Compute the base
     ;; storage slot of the new queue item.

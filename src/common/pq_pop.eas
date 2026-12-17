@@ -27,12 +27,13 @@
 #define VERIFIER_CALLDATA_SIZE = 2468
 
 ;;; VerifyProofOfPossession computes the PoP message hash, ABI-encodes
-;;; verify(root, P, m0, 0, sig), STATICCALLs VERIFIER, and jumps to fail
-;;; unless the call succeeds and returns the 32-byte word 1.
+;;; verify(root, P, m0, 0, sig), calls the VERIFIER.
+;;;
+;;; This leaves 0 on the stack if the signature is valid, and 1 otherwise.
 ;;;
 ;;; Assumes memory past 0x99c has not been written (the 8 trailing ABI padding
 ;;; bytes at 0x99c..0x9a4 are zero). Overwrites memory [0x00, 0x99c).
-#define %VerifyProofOfPossession(proof_offset, fail) { ; []
+#define %VerifyProofOfPossession(proof_offset) { ; []
     ;; 1. Compute m0 = keccak256(POP_DOMAIN ++ uint256(chainid) ++ calldata[0:88]).
     ;;    Input is 32 + 32 + 88 = 152 bytes at memory [0x00, 0x98).
     push POP_DOMAIN          ; [domain]
@@ -121,6 +122,4 @@
     push 1                   ; [1, result, err]
     xor                      ; [1 ^ result, err]
     or                       ; [err]
-    push $fail               ; [fail, err]
-    jumpi                    ; []
 }

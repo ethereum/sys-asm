@@ -145,7 +145,8 @@ handle_registration:
     ;; hash over the domain, chain id and calldata[0:88], padded with eight
     ;; zero bytes to 40 bytes. The proof does not sign pq_data[40:80] or
     ;; sweep_threshold.
-    %VerifyProofOfPossession(INPUT_SIZE, @revert) ; []
+    %VerifyProofOfPossession(INPUT_SIZE) ; [err]
+    jumpi @revert          ; []
 
     ;; Load sweep_threshold (calldata[128:130]) into the top 2 bytes of a word
     ;; (bits 240..255), zeroing the signature bytes that follow it.
