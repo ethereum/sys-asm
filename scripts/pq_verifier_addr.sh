@@ -43,7 +43,7 @@ if [ "${1:-}" = "--check" ]; then
     fi
   }
 
-  eas_addr=$(sed -n 's/^#define VERIFIER = \.address(\(0x[0-9a-fA-F]\{40\}\)).*/\1/p' src/common/pq_pop.eas)
+  eas_addr=$(sed -n 's/^#define VERIFIER = address(\(0x[0-9a-fA-F]\{40\}\)).*/\1/p' src/common/pq_pop.eas)
   sol_addr=$(sed -n 's/^address constant verifier_addr = \(0x[0-9a-fA-F]\{40\}\);.*/\1/p' test/PQRegistration.t.sol)
   sh_addr=$(sed -n 's/^verifier=\(0x[0-9a-fA-F]\{40\}\).*/\1/p' scripts/pq_chain_id.sh)
 
