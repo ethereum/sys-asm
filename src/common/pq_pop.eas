@@ -5,29 +5,29 @@
 ;;; a signature over the registration proof-of-possession message.
 ;;;
 ;;; Verifier ABI:
-;;;   verify(bytes20 root, bytes20 P, bytes32 m0, bytes8 m1, bytes sig) -> bool
+;;;   verify(bytes20 P, bytes20 root, bytes32 m0, bytes8 m1, bytes sig) -> bool
 ;;;
 ;;; Request calldata begins with bls_pubkey (48 bytes) ++ xmss_pubkey (40
-;;; bytes: root (20) ++ P (20)), and carries the 2264-byte signature
-;;; (e (4, LE) ++ R (20) ++ 80 chain values (1600) ++ 32 siblings (640))
+;;; bytes: P (20) ++ root (20)), and carries the 2264-byte signature
+;;; (e (4, BE) ++ R (20) ++ 80 chain values (1600) ++ 32 siblings (640))
 ;;; starting at proof_offset.
 
 ;;; EIP-7997 CREATE2 deployment address for bytecode/lean-xmss/leanxmss_initcode.hex
 ;;; with placeholder salt 42 (see scripts/pq_verifier_addr.sh).
-#define VERIFIER = address(0x55a0529f56631235589839885be55f8a40f704f8)
+#define VERIFIER = address(0xca0387b97b3058752bac0e22af230b083da7a0b9)
 
 #define POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1")
 #define VERIFY_SELECTOR = selector("verify(bytes20,bytes20,bytes32,bytes8,bytes)")
 
 #define SIGNED_SIZE = 88         ; bls_pubkey (48) ++ xmss_pubkey (40)
-#define PROOF_SIZE = 2264        ; e (4, LE) ++ R (20) ++ 80*20 ++ 32*20
+#define PROOF_SIZE = 2264        ; e (4, BE) ++ R (20) ++ 80*20 ++ 32*20
 
 ;;; Standard ABI-padded calldata size:
 ;;;   4 (selector) + 5 * 32 (head) + 32 (sig length) + 2272 (2264-byte sig padded to 32 bytes) = 2468.
 #define VERIFIER_CALLDATA_SIZE = 2468
 
 ;;; VerifyProofOfPossession computes the PoP message hash, ABI-encodes
-;;; verify(root, P, m0, 0, sig), calls the VERIFIER.
+;;; verify(P, root, m0, 0, sig), calls the VERIFIER.
 ;;;
 ;;; This leaves 0 on the stack if the signature is valid, and 1 otherwise.
 ;;;
@@ -50,7 +50,7 @@
     push 0                   ; [0, 152]
     keccak256                ; [m0]
 
-    ;; 2. ABI-encode verify(root, P, m0, m1=0, sig) at memory [0x00, 0x9a4).
+    ;; 2. ABI-encode verify(P, root, m0, m1=0, sig) at memory [0x00, 0x9a4).
     ;;    0x00..0x04: selector (0xfa09dd53).
     push VERIFY_SELECTOR     ; [sel, m0]
     push 224                 ; [224, sel, m0]
@@ -58,22 +58,22 @@
     push 0                   ; [0, sel<<224, m0]
     mstore                   ; [m0]
 
-    ;;    0x04..0x24: root = calldata[48:68] left-aligned (low 12 bytes zero).
+    ;;    0x04..0x24: P = calldata[48:68] left-aligned (low 12 bytes zero).
     ;;    calldataload(36) loads calldata[36:68]; shifting left 96 bits aligns
     ;;    bytes 48..68 at the top of the word and zeros the low 12 bytes.
     push 36                  ; [36, m0]
     calldataload             ; [w, m0]
     push 96                  ; [96, w, m0]
-    shl                      ; [root, m0]
-    push 0x04                ; [0x04, root, m0]
+    shl                      ; [P, m0]
+    push 0x04                ; [0x04, P, m0]
     mstore                   ; [m0]
 
-    ;;    0x24..0x44: P = calldata[68:88] left-aligned (low 12 bytes zero).
+    ;;    0x24..0x44: root = calldata[68:88] left-aligned (low 12 bytes zero).
     push 56                  ; [56, m0]
     calldataload             ; [w, m0]
     push 96                  ; [96, w, m0]
-    shl                      ; [P, m0]
-    push 0x24                ; [0x24, P, m0]
+    shl                      ; [root, m0]
+    push 0x24                ; [0x24, root, m0]
     mstore                   ; [m0]
 
     ;;    0x44..0x64: m0 (first 32 bytes of the 40-byte message).

@@ -33,7 +33,7 @@ fi
 sender=0x00000000000000000000000000000000000000f1
 # The address that `evm run` puts the code at.
 receiver=0x0000000000000000000000007265636569766572
-verifier=0x55A0529f56631235589839885Be55f8a40f704f8
+verifier=0xCA0387b97b3058752bAC0e22Af230b083dA7a0B9
 tail_slot=0x0000000000000000000000000000000000000000000000000000000000000003
 
 # Two chain ids: narrow fits in 8 bytes; wide is 32 bytes ending with narrow.
@@ -42,12 +42,12 @@ wide=112233445566778899aabbccddeeff0011223344556677888102030405060708
 
 # Deterministic request fields: bls_pubkey (48B), xmss_pubkey (40B), validator
 # unsigned pq_data (40B), sweep_threshold (2B LE), and 2264B signature starting
-# with 4-byte little-endian leaf index 0x04030201 (01020304).
+# with 4-byte big-endian leaf index 0x04030201 (04030201).
 bls_pubkey=101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
-xmss_pubkey=27747c70e7c817209a95062a6d32649fd096246fe4de5f1c851cc185892ff7020b400977acb24670
+xmss_pubkey=13bb18d4663ae8bc58922b2bcf11cff836e39612d7e6afff441b6fdebfc11cc6d2ba243268311bd9
 extra_pq=a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8
 sweep_threshold=3412
-sig="01020304$(printf 'ab%.0s' $(seq 1 2260))"
+sig="04030201$(printf 'ab%.0s' $(seq 1 2260))"
 
 pop_domain=$(cast keccak "leanXMSS registration proof of possession v1")
 m0_wide=$(cast keccak "0x${pop_domain#0x}${wide}${bls_pubkey}${xmss_pubkey}")

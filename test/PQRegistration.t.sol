@@ -16,12 +16,12 @@ uint256 constant registration_fee = 0.0005 ether;
 // placeholder salt 42 (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 bytes32 constant verifier_salt = bytes32(uint256(42));
-address constant verifier_addr = 0x55A0529f56631235589839885Be55f8a40f704f8;
+address constant verifier_addr = 0xCA0387b97b3058752bAC0e22Af230b083dA7a0B9;
 
 uint256 constant pubkey_size = 48;
-uint256 constant xmss_pubkey_size = 40; // root (20) ++ P (20)
+uint256 constant xmss_pubkey_size = 40; // P (20) ++ root (20)
 uint256 constant signed_size = pubkey_size + xmss_pubkey_size; // 88 bytes
-uint256 constant proof_size = 2264; // e (4, LE) ++ R (20) ++ 80*20 ++ 32*20
+uint256 constant proof_size = 2264; // e (4, BE) ++ R (20) ++ 80*20 ++ 32*20
 uint256 constant verifier_calldata_size = 2468; // 4 + 6*32 + 2272 (2264 padded to 32)
 uint256 constant consolidation_size = 128; // pubkey (48) ++ 0x00*32 ++ target_pubkey (48)
 uint256 constant system_call_gas_limit = 30_000_000;
@@ -33,8 +33,8 @@ uint256 constant request_gas = 30_000_000;
 bytes32 constant pop_domain = keccak256("leanXMSS registration proof of possession v1");
 bytes4 constant verify_selector = bytes4(keccak256("verify(bytes20,bytes20,bytes32,bytes8,bytes)"));
 
-// Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (781 bytes).
-bytes32 constant leanxmss_runtime_codehash = 0xbe4bd15338f144d69c6c101b759315ee9097619a6456b6e12d2ce58d33dd6625;
+// Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (757 bytes).
+bytes32 constant leanxmss_runtime_codehash = 0xc85cefb5e01a72b559e87e67fe07772e3e18fc04e62589275de3611736fbe955;
 
 // MockLeanXmssVerifier stands in at verifier_addr for the queue/fee/interface
 // tests. Its fallback runs under STATICCALL, checks canonical ABI encoding of
@@ -105,26 +105,26 @@ contract MockLeanXmssVerifier {
     }
 
     // Validate canonical 2468-byte ABI payload for
-    // verify(bytes20 root, bytes20 P, bytes32 m0, bytes8 m1, bytes sig).
+    // verify(bytes20 P, bytes20 root, bytes32 m0, bytes8 m1, bytes sig).
     bool ok = msg.data.length == verifier_calldata_size && bytes4(msg.data[0:4]) == verify_selector;
     if (ok) {
-      bytes32 root;
       bytes32 P;
+      bytes32 root;
       bytes32 m1;
       uint256 sigOff;
       uint256 sigLen;
       uint256 tailPad;
       assembly {
-        root := calldataload(0x04)
-        P := calldataload(0x24)
+        P := calldataload(0x04)
+        root := calldataload(0x24)
         m1 := calldataload(0x64)
         sigOff := calldataload(0x84)
         sigLen := calldataload(0xa4)
         // Bytes [2460, 2468) are the trailing 8 zero-padding bytes of sig.
         tailPad := shr(192, calldataload(2460))
       }
-      ok = uint96(uint256(root)) == 0
-        && uint96(uint256(P)) == 0
+      ok = uint96(uint256(P)) == 0
+        && uint96(uint256(root)) == 0
         && m1 == bytes32(0)
         && sigOff == 0xa0
         && sigLen == proof_size
@@ -363,8 +363,8 @@ abstract contract PQRegistrationTest is Test {
 
   // testVerifierCalldata verifies that the contract forwards the exact
   // canonical 2468-byte ABI encoding of
-  // verify(root, P, m0, 0, sig) to verifier_addr across distinct keys,
-  // little-endian leaf indices (0, 0x04030201, 0xffffffff), unique full
+  // verify(P, root, m0, 0, sig) to verifier_addr across distinct keys,
+  // big-endian leaf indices (0, 0x04030201, 0xffffffff), unique full
   // signatures, and chain ids.
   function testVerifierCalldata() public {
     uint32[3] memory leaves = [uint32(0), uint32(0x04030201), type(uint32).max];
@@ -481,9 +481,9 @@ abstract contract PQRegistrationTest is Test {
   // through the EIP-7997 CREATE2 factory (bytecode/factory/main.hex) with
   // placeholder salt 42, verifies it lands at verifier_addr with runtime equal
   // to bytecode/lean-xmss/leanxmss.hex, and runs a real signed proof at leaf
-  // 0x04030201 (little-endian 0x01020304 inside the 2264-byte signature) end
-  // to end, plus negative checks on mutated fields, big-endian leaf index, and
-  // wrong chain id.
+  // 0x04030201 (big-endian 0x04030201 inside the 2264-byte signature) end
+  // to end, plus negative checks on mutated fields, little-endian leaf index,
+  // swapped P/root public key halves, and wrong chain id.
   function testRealVerifierSmoke() public {
     deployRealVerifier();
     vm.chainId(31337);
@@ -492,8 +492,8 @@ abstract contract PQRegistrationTest is Test {
     addRequest(address(this), req, registration_fee);
     assertEq(systemCall(), makeRecord(address(this), req), "unexpected smoke record");
 
-    // Single-bit flips across bls_pubkey, root, P, all 4 bytes of the
-    // little-endian leaf index (sig[0:4]), randomizer R (sig[4]), a chain
+    // Single-bit flips across bls_pubkey, P, root, all 4 bytes of the
+    // big-endian leaf index (sig[0:4]), randomizer R (sig[4]), a chain
     // value (sig[24]), and a Merkle sibling (sig[1624]) must all be rejected.
     uint256[13] memory flipOffsets = [
       uint256(0),
@@ -514,14 +514,22 @@ abstract contract PQRegistrationTest is Test {
       checkRejected(address(this), flip(req, flipOffsets[i]), registration_fee, "mutated smoke proof must fail");
     }
 
-    // Swapping the 4-byte leaf index from little-endian (01020304) to
-    // big-endian (04030201) must fail verification.
-    bytes memory beLeafReq = bytes.concat(req);
-    beLeafReq[inputSize() + 0] = 0x04;
-    beLeafReq[inputSize() + 1] = 0x03;
-    beLeafReq[inputSize() + 2] = 0x02;
-    beLeafReq[inputSize() + 3] = 0x01;
-    checkRejected(address(this), beLeafReq, registration_fee, "big-endian leaf index must fail");
+    // Swapping the 4-byte leaf index from big-endian (04030201) to
+    // little-endian (01020304) must fail verification.
+    bytes memory leLeafReq = bytes.concat(req);
+    leLeafReq[inputSize() + 0] = 0x01;
+    leLeafReq[inputSize() + 1] = 0x02;
+    leLeafReq[inputSize() + 2] = 0x03;
+    leLeafReq[inputSize() + 3] = 0x04;
+    checkRejected(address(this), leLeafReq, registration_fee, "little-endian leaf index must fail");
+
+    // Swapping the 40-byte public key from P || root to root || P must fail verification.
+    bytes memory swappedPkReq = bytes.concat(req);
+    for (uint256 k = 0; k < 20; k++) {
+      swappedPkReq[pubkey_size + k] = req[pubkey_size + 20 + k];
+      swappedPkReq[pubkey_size + 20 + k] = req[pubkey_size + k];
+    }
+    checkRejected(address(this), swappedPkReq, registration_fee, "swapped P/root public key must fail");
 
     // Wrong chain id changes m0 and must fail verification.
     vm.chainId(1);
@@ -928,15 +936,6 @@ abstract contract PQRegistrationTest is Test {
     return address(uint160(0x10000 + x));
   }
 
-  // le32 encodes a uint32 as 4 little-endian bytes.
-  function le32(uint32 v) internal pure returns (bytes4 out) {
-    bytes1 b0 = bytes1(uint8(v));
-    bytes1 b1 = bytes1(uint8(v >> 8));
-    bytes1 b2 = bytes1(uint8(v >> 16));
-    bytes1 b3 = bytes1(uint8(v >> 24));
-    return bytes4(bytes.concat(b0, b1, b2, b3));
-  }
-
   // makeRequest builds a deterministic registration request for index x,
   // reusing templateSig for speed across large queue tests.
   function makeRequest(uint256 x) internal view returns (bytes memory) {
@@ -963,7 +962,7 @@ abstract contract PQRegistrationTest is Test {
     return bytes.concat(bls, xmss, extra, sweep, templateSig);
   }
 
-  // makeUniqueRequest builds a request with a distinct little-endian leaf index
+  // makeUniqueRequest builds a request with a distinct big-endian leaf index
   // and a 2264-byte signature whose every 32-byte chunk is derived from seed.
   function makeUniqueRequest(uint256 seed, uint32 leaf) internal pure returns (bytes memory) {
     bytes memory bls = bytes.concat(
@@ -987,15 +986,16 @@ abstract contract PQRegistrationTest is Test {
     return bytes.concat(bls, xmss, extra, sweep, makeSignature(seed, leaf));
   }
 
-  // makeSignature fills a 2264-byte signature starting with le32(leaf)
-  // followed by deterministic pseudo-random bytes derived from seed.
+  // makeSignature fills a 2264-byte signature starting with bytes4(leaf)
+  // (big-endian) followed by deterministic pseudo-random bytes derived from
+  // seed.
   function makeSignature(uint256 seed, uint32 leaf) internal pure returns (bytes memory sig) {
     sig = new bytes(proof_size);
-    bytes4 leLeaf = le32(leaf);
-    sig[0] = leLeaf[0];
-    sig[1] = leLeaf[1];
-    sig[2] = leLeaf[2];
-    sig[3] = leLeaf[3];
+    bytes4 beLeaf = bytes4(leaf);
+    sig[0] = beLeaf[0];
+    sig[1] = beLeaf[1];
+    sig[2] = beLeaf[2];
+    sig[3] = beLeaf[3];
     for (uint256 off = 4; off < proof_size; off += 32) {
       bytes32 w = keccak256(abi.encode("sig", seed, off));
       uint256 n = min(32, proof_size - off);
@@ -1009,11 +1009,11 @@ abstract contract PQRegistrationTest is Test {
   // the registration contract must send to verifier_addr for req on the current
   // chain.
   function expectedVerifierCalldata(bytes memory req) internal view returns (bytes memory) {
-    bytes20 root = bytes20(slice(req, pubkey_size, 20));
-    bytes20 P = bytes20(slice(req, pubkey_size + 20, 20));
+    bytes20 P = bytes20(slice(req, pubkey_size, 20));
+    bytes20 root = bytes20(slice(req, pubkey_size + 20, 20));
     bytes32 m0 = keccak256(abi.encodePacked(pop_domain, vm.getChainId(), slice(req, 0, signed_size)));
     bytes memory sig = slice(req, inputSize(), proof_size);
-    return abi.encodeWithSelector(verify_selector, root, P, m0, bytes8(0), sig);
+    return abi.encodeWithSelector(verify_selector, P, root, m0, bytes8(0), sig);
   }
 
   // send calls the contract from the given address, with the given value. A
@@ -1126,17 +1126,17 @@ abstract contract PQRegistrationTest is Test {
   }
 
   // smokeRequest returns a real leanXMSS proof-of-possession request signed
-  // with ethereum/lean-xmss's evm/xmss.py at leaf 0x04030201 (LE 0x01020304
-  // inside the 2264-byte signature) for chainId 31337.
+  // with ethereum/lean-xmss's evm/xmss.py at leaf 0x04030201 (big-endian
+  // 0x04030201 inside the 2264-byte signature) for chainId 31337.
   function smokeRequest() internal pure returns (bytes memory) {
     bytes memory bls = hex"101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
-    bytes memory xmss = hex"27747c70e7c817209a95062a6d32649fd096246fe4de5f1c851cc185892ff7020b400977acb24670";
+    bytes memory xmss = hex"13bb18d4663ae8bc58922b2bcf11cff836e39612d7e6afff441b6fdebfc11cc6d2ba243268311bd9";
     bytes memory extra = pqDataSize() == 80
       ? bytes(hex"a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8")
       : bytes("");
     bytes memory sweep = sweepThresholdSize() == 2 ? bytes(hex"3412") : bytes("");
     bytes memory sig = bytes.concat(
-      hex"0102030490d8263252b2d489ded14726fd89a2058e558a248efe9e935d978d776dc6e1402d25e363fae2dd12d2a56af58bd7ba3f25017b8b4fd74726222b010f2e061b071198f6a90c053547995f36a239d0ae3f598424ba6b2301b6eaf2d36ddfe902052c5d0d7cba2b48560f808d33a779ba75b53f09a707bc2b4e842abb872ffbebf9ee1b4d1cfe4ee2bd6c1215f3ac5f97299a8c6528d6a4e629af60d3b5abf9b943e28e21e1de9adefffd1eb099c0802d0897234aea239b30db985ab708b0b0d8a04a78838ab8009e3b6fafeab9dcc7a79a6a451cba1264d9168f19fcaec4e606c3524c85adf0ad42f62e95afcb17666ae3895c405f81018bb98b19f2d663c649559c65e861af188033d168396bffc7fd53a0c77d99712bdab8e1ef2a2d97b03d393d97b890b75a18700fb2f54af2a231078b0417f79a54e6a39931ab58fa652b1761bcdaabacb52bcbe46ac4e7543a1216b7f902086054e4ecd114fc9919b0559a0367094cbe511f1d3c44a924a1a9bac099c5ed2ba873ffc80d1393b7776871aa3a9fda216d0eca9f142660b86e22a2ab68b326a31c65881771a18144a9f375743cd0e1c9482257898c54c2ca85cb5a0941599960853798e4a06fa61ebca0afc1faf5b4533ea0b05a54faf0b99e3d9a93854d33de981aa86a9983c99450f79fc9fc94b83a78826c3e2d53b8cb4040c6d4f77654c2fe5b6468c84dce84281a73d51b67ff9e08ee917f92f7fe7eebd1493b9dcc3e4d7ac987eb451f2d8f6d38a10734cb0bba2ee4e5768b2cba5e2b3169799cd7bed71ad6a3bb386fa400f87f7aee1108f0c9b51768213f8bbf82365d50edcb22b4ae32182d4ee8232145596f957ec6a474207a608b21baf087c8dcc0b8789aa40e5f3a28b918b5fba27e089eac1de42fd174e0e611327ac2d18bca932a5f17c15ef20794f4dc059d455db89dc5466e102b3e6bd6aeda9387a70fdec6b6364233e9f0751644aa2cb24f9e9339b81e1ba697fb5f7e4550667160236c21b36fd9fd3db7d99da26cb630bf11a94ac9a9a9509588c93452ad4847eaaf35444edff78e1d5b7ae24864c2cfa865b9db0f926ebf6cc381dc68f07d01f1a43cebb6c9d2a2855c448ae8dad0ee1fd8025038fa7cfefb25686e2036e44a2fe106ad853d4078e19b520e376059bf86f286256f44f8a5d7d97ac7a2fb8f1759a6d50bc0317f8120c9bfaac52e4ce639e1da1d1c79e99921577d4c5a92a02c0d69fcc0267c808002d904eb1d4c6472d33fa579a5eec54772b596745d3cb273be7939dee801f8f5c75d018c59c44f4c21a710d3fd21ea3115c2084ee96c7dfc6462bc73583311bc09cf975f409dbf226e09e6adc1abf74ad29d221142733bb2b3627a22e0bdf7fb4671f7cc529204b70c7dbb578b1b60f423b058e643325cfccc0e12b5c444f106dc7347c10409a78b7a53733c0e177ef259580a82b6ddf0b44bbe442d3a056b6f96feb019e12f50771651e2a7594c7cd48c85855e74564ff830965e206994bb74b9fb027551c9f4e4e392849b85482bfeb5e19f176512be3c2865e50caec799cd60cd565788c427bdb34cbd014ec0f513b3494a95adfba1c9729993637fac23d2a3da9e2f9fe7c18548f8f1f2859b54e1056443a7023cc62a09a4a8ecacfc11da63af7ecfb21f1a0c325172e43a4fd34a816f680247ea500e962101a7223daa9feb42458b7647af81a59d5b408a8973251fe5cb4d94e54957e8e5f87a7b9ee29e4fcebbe7646c93768527650fd7b9bbba3aa88bf7eacd6caa6391e6b0fcffc076fab755e3444c7fa6c99c294a595c81c2d2a3be1cd17549baa613a2ffadb4d2c9bbe29257a815cbb661d069cc654f5400a08615232c85169317e4a4995a7799c556792015a0ad74138ff2fdce447020b16a8954a93faeb20b06287e9bd6450098f968b34a2b17910e0af083ca43feaf77746e340580008f61b76b4ad77a38647a723ad6d1591273a7003c01e82f10ede3921fbbc7a0efc6ab3594ba13f37b4ff6c625cc3dfe1445fa4b3d040bc812c6d546b8fae357c18f4c1dc23edc156005d496926ff2f1d47116f1acf9ab8fa3970b5e806cc29b61613de9dae9fc33898d50ecc5db70361b283c435f63443cd3ae58c7cd61aed3ace039b486aa20516a6fb5f2234bd4e786e1fc45b75302ae59428a94f5c31ac97ce3c46df22d89c1176bf79508a6555179b57901123728281257609d515d12831d11118015fb53bccf26ad2fd6b3ee514e2f1832b9ae9f3322c885e04f9a7315432cf8b2c8b279638369e1c27598f27e2162f5d74ecd5c9f479908ec16ee876e09bfc7467f46d1868ecc14749f4080426d200d6caa5237e5b3daba93c7ee8c81f49c4447a2ce5dc977c197c2b8c0c22171f76a61130e7414f20db46ab75f050c8463cdb820df8e48f0a3109cb5c165846d70bad425b9a7890eeeffeadcdbd9eb04b0f2abb8f2d2308c190d23f0fb867f0bc065249cdee4d2bf5b9161d24379fb47b926ff2546c36f66626eec69aff68fe2cf01a5ad1acedc0aef17bfcd0e09da417114014ee292bcd37f3580c94cb4bb4da392e9224d3b3617ec92dcedc615ccd62c7afc2511132cb79d8acda499d6097b5ace26615050a650792fbecd3853eff93ac53295c9c642816a8fc39359c0fc642ae2b220a594f9294ed84c74c9b782901a367423e56f34c2678885b09a01e6513c2fff81390be9993432c9614f5fa80710bd17bdc3a433f9a08ee0dd69b9ea0e1dd2b43e2fff8f8dedcd0080187d2072d70293f6d09723bb8b8f9da74f282ad00a5b508fcdef80920c42f9b2e5816935161a72518e032ba0565f845e1e3157223b637d77697a2c9d5a571b43ac0c3f0c75f151ca860581f963b58d07f9d951dc095e8201d32d9c844afb0e8430f1d0e20b8fdc09663cd0793a4a95c19347d165350094db8b15a224ae2c22aed0be09cd733aebdffa52fa4794416d6b012f1557bd53c713ee9ba050e3dcd467188d4cc13cd46549ff35e90b045078cec1427a61278cb050ae017c5e06e4a4d4e37b44576b1ace366662c9d0403faf9c28aa84566839f87f2b3aa47056e6a56d0ba4d773a25722243f8e1b635fcb0834697a8ebb3f5f2f54fcb64982e358626d94103696b7f1a339b995752d46e93032f9a0c915c72db19b2992efb8a1d095376c48117c2209f0c185565fcde80f0184"
+      hex"04030201a608516b36a38a5f5c686bb336f193868801aeb014faedc29393ef63d6ddf8a14bf92d50c6f2e620e4269941afee13f2cdc601876a357a699b4679411100dc851e8e6131244fbfa3b21c63f2573d94c70d6cebbf4a96ac734914428b402e18c4dc9108010a314cd9cad63da37a508d780d1fbd876e244981479d929a9903599b48fdabf8258abf7eaf352c64b959ffe387731616236574104a1985b0d9b3758ee1b8084f5e0e2c3e2c3a732a4f91cf3099518038a70c41cc55dd491223bc3868d4f9c8155f27ab748b8f659ec7254f181f59eab32127fb7fbd237d586fe2bbc09059d787c3b94bfc6f971cc086cb6cefdd4c1e752f53852062c53007c08d052abebf33eb9bda7f544c1b35b65cfbb2913e705984e89615aea842a499ac18187f63eabae83cc9d4873885e1cf1c4c836c9ccac8309aa6e0c95636cdff60871ce8228aceb51cc5f4da6488211021778b0905ee8ddfcb529f588aff7f7faf9826afdb102c2a5c7aadb428f62895411603ece5d301ba1203a04f2684b0c1479c408d0e8779ecfc8449b5ddb1a1214dfac23d6c1043db0ea7219bd347291ca867e3e435c867ffa307e25894f3318ca7ec61a77719d21b662a848b3d2c6f60e95885d5938219d0b4bcf677910e1efc661a3b1d0502b2bebb58bb2e3aa2a1a091c80b00b34b79e470a542dc88a0ee217153891289e02a1c2433e8a4bfea0aa765f8b98baf9e2c3666c0e5f8b33db24f93de40c516721d024b2178cd614d088c262dd6775598e369fa5c8d7189b01646b63df9f97122b707c178bc601fedae007ac372a4cbd6052bc6873d2d117c529c4d189ecb8df1bbc7d65e371fa87443b1c1f70c426ec5739c344cb983729cfc88d3d47108478fa3ea3f89453b0c8bed78051b8f4cdb3adc6032d52bf4292ca3c546b77d5523be2c21a703987200367c315d49f094631b85a6356d52be535a3dc3a63b42556ecdf4742a33582142bd1183f20991cb0d11136f6ed8b8fd565e6b6bf9743b492f73a2e884c63eb06eab47eb694ae940cd2cbd38220e80f21e2210050aa8a7b3f7868df2bfa3376c638785512389a57baaef51bc63c4a63677b554f6ad8f00eae33221b8a43dd37de15e3627b262d351629c966be2b4afb9989ab781d1d318113bcac3cd34d4719a861e239c1c2e44c1f70689ca829f81753f4975e62ee4df607e58cba649f4ab0d8ccbb60ce6a9a687fc1d979dfaa2febc5923a67e4fee377f5e6c8e841a10a091cc3e426da42d05b90bb823ccf2c3db5deaa92bb0de5cad9c9076ad232af1322a3a685f601c581627c92c16db6fa3a529ebc48da241bfadf80b1494cad028fa2c170a95bf8cfdcc12a7b43863e6750d2de1be5492cd8bfa6967231ee21dc6b382a29d8889fbbae19f37b43d629b752771a7389e684bba8ee7ecedd2ab2b3c2be9868bf0f4652e5f51417c33ccc462ba7a28369efcaf6ec27202bc3100b5a48ceac1f911db4d2dd9bd03229613190ada0375d0df8f0ce6467afcae5f3bd7e871f324848e877d36739edef2fd9816c8722f60fde4dcdf8cff6c72c3a3f3e4e9bfaccb9269bb9542c472907138c9cd0678e9cf519752ce329d060ac4b1ce9c58ee12d0b1171e9768417f08d83df8d9b63c6f369eeb964916f79a88311edf016cdf6e957e92ec006fb5b5589d1b7702b9251d9689f1618f32702105f34dee9306f7a88d98dacd7a77429cfa011d615e62d48fc16aa1eda22e7e8276cdb43868797ce4d182423b4220f505e65a7ed014aaf3dd80b6a91d427b337ecffc6e812002391fa1b7cdcb159278c0f2f65b5e443304e96855fd1069829b804d737002d5b014481fb07228fe370c79a818c379179effc05fc41cc20d92255bdc4416e463e4e119284c029a23f33974eb0bf67a1ce88c615c1e1fd55134be04a8ec0382fc259cb46c1ce4e2df0dfde4d703359f5c6015aaf570de58082a1e54c6901f69497d4f43a6fec68dbdb8ab5207ec3f1d3a11d0d136866057a38366502625454b16c7bcb83eb397898fe3580cbe9b20735a1042d6109cf0545c0fbe778b4d5c22a6d605920a5dea06ccc8c07c800729170a1ef61d5b0897d6384f41455940f529aee35a3999d66e8e84747107ae9a5772c563008bb5f25af4ff272f360e67a7a740aa776ca3beebe34f23cc90ca08c89d9df1f22ff2dc6238835d934e58a7ad29ea60406fa4acf7d4e3c7dbe6372216fc9c0f5e7df9d8eeb48aa7ce39112a7f83c907f237dbfe9f89fc3e99249a5118c3878f5f0edbf7e775d94606cb69e87fb67768c42438fbd9e1f079c103728772e3ea4190a5eac27cd052ebcc1719c5da9cc9ffc4ed5bc3c8ce32643d9ba231192d76f8a999560896445c0c17c42cb2dfec835b5bdfa77d59af92b1706cdfea770c9150bdcab213bbe61c933603d99b673fe747b5d7ae8a176bf44a1c0e941f85e7bdfced2fde15e18024562b920fa193c9c4065b7578ff0ea421b22e58f9aa7e855ca7f60e7cdc78a0ddf593895fabb0923cc4f8f390c4d21d45dd785cefadedafc5c8d3d939077e7491c11b41b3c009ee7ac4fe4756e95adc0cae255720c01f4ac9f247f6fda5767880ca88a15c29483ba6441f74946b3e5ef55fd527a146224ed84e397237d1afb6b60c4bcd3a58ffc14adb750b48af817cd548cc2f0f79747f99ce0d7dc18db245ec0a8d1adec5a6df3f4c5bfbb6cc956c96a0f858834aaa282332dfd11dade65338094eb40cc9c276d6728d9838629928e94ce32d1fb564915d4ae84dec3aa65a7edbd7cbfc6251c1e752302b9ad02123b59059f72ca742cdf4e0221ec66e38d87b67de50bc37f1fd01dbe5705a1ba2bb733fe8555b7009e93ee2515d45fc92b29a75b89c688f570dd2fba6d0d3cfc9a3b078342166913b27e16d95711737b69f4a0aa7ec1f4721dce93c13fa335fff08790bddfe1639269ad2b46415623fe0af8f89db5851ac9a359b08785cff8973d3e42490fa7419483ef637cdc90a86d25a1503e479ae9ec38bf7dcc1b5a96ef43b5e3db49137f90faa6b06b8c8cc0ebd8e3c29cff882cb35fdc8436a56ae3272259568dcedbf361e50b8ec0386302be4c764c79fc8498a23e842d6bb515a7fd034eb79eb4f884581ab7a1d1b38a4355749e898b46a7f9599086ef2f0439e8e6c663d829981cce129e3d064577f0d7fe2966b8154280bf34392"
     );
     return bytes.concat(bls, xmss, extra, sweep, sig);
   }

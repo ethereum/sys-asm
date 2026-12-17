@@ -3,9 +3,8 @@
 ;;;
 ;;; A caller (expected to be a builder's execution address) submits a 48-byte
 ;;; builder public key, 40 bytes of post-quantum material and a 2264-byte
-;;; leanXMSS proof of possession (4-byte little-endian leaf index ++ 2260-byte
-;;; signature). The contract charges a fee, checks the proof and queues a
-;;; record of
+;;; leanXMSS signature. The contract charges a fee, checks the signature and
+;;; queues a record of
 ;;;
 ;;;     source_address (20) ++ builder_pubkey (48) ++ pq_data (40)
 ;;;
@@ -13,11 +12,11 @@
 ;;; to MAX_PER_BLOCK records and returns them concatenated. The consensus layer
 ;;; checks that source_address controls the builder.
 ;;;
-;;; pq_data is a leanXMSS public key (root (20) ++ P (20)), and the proof is a
-;;; signature by that key which binds it to the builder public key. This
-;;; contract verifies the signature via STATICCALL to the standalone leanXMSS
-;;; verifier (see common/pq_pop.eas) and reverts unless it returns true. The
-;;; proof is neither stored nor logged.
+;;; pq_data is a leanXMSS public key (P (20) ++ root (20)), and the signature
+;;; is a proof of possession by that key which binds it to the builder public
+;;; key. This contract verifies the signature via STATICCALL to the standalone
+;;; leanXMSS verifier (see common/pq_pop.eas) and reverts unless it returns
+;;; true. The signature is neither stored nor logged.
 ;;;
 ;;; The queue and storage layout of each item are identical to the EIP-7251
 ;;; consolidation request contract. The fee and the system call are those of

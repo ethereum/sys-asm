@@ -6,13 +6,13 @@
 ;;;
 ;;;   - A 2394-byte registration: a 48-byte validator public key, 80 bytes of
 ;;;     post-quantum material (whose first 32 bytes are not all zero), a 2-byte
-;;;     little-endian sweep threshold, and a 2264-byte leanXMSS proof of
-;;;     possession (4-byte little-endian leaf index ++ 2260-byte signature).
-;;;     The first 40 bytes of pq_data are the leanXMSS public key (root (20) ++
-;;;     P (20)), and the proof binds that key to validator_pubkey and chainid.
-;;;     The contract verifies the proof via STATICCALL to the standalone
-;;;     leanXMSS verifier (see common/pq_pop.eas) and reverts unless it returns
-;;;     true. The proof is neither stored nor logged.
+;;;     little-endian sweep threshold, and a 2264-byte leanXMSS signature.
+;;;     The first 40 bytes of pq_data are the leanXMSS public key (P (20) ++
+;;;     root (20)), and the signature is a proof of possession binding that key
+;;;     to validator_pubkey and chainid. The contract verifies it via
+;;;     STATICCALL to the standalone leanXMSS verifier (see common/pq_pop.eas)
+;;;     and reverts unless it returns true. The signature is neither stored nor
+;;;     logged.
 ;;;
 ;;;   - A 128-byte consolidation: a 48-byte validator public key and 80 bytes
 ;;;     of pq_data starting with 32 zero bytes followed by a 48-byte target
