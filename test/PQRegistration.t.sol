@@ -12,11 +12,15 @@ uint256 constant unused_slot = 1;
 uint256 constant inhibitor = type(uint256).max;
 uint256 constant registration_fee = 0.0005 ether;
 
-// EIP-7997 CREATE2 address for bytecode/lean-xmss/leanxmss_initcode.hex with
-// placeholder salt 42 (see scripts/pq_verifier_addr.sh).
+// EIP-7997 CREATE2 deployment salts and addresses for the EIP-8483 contracts
+// (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-bytes32 constant verifier_salt = bytes32(uint256(42));
-address constant verifier_addr = 0x9464A3560c62D1bc311ac0c5B83b9819a34d6eA1;
+bytes32 constant validator_salt = bytes32(uint256(20016546));
+address constant validator_addr = 0x8874C93c00294137fc7f76089058d1cdf40A8483;
+bytes32 constant builder_salt = bytes32(uint256(11116990));
+address constant builder_addr = 0xB02e5E352e1aBbD14eBB6968110CAc90270b8483;
+bytes32 constant verifier_salt = bytes32(uint256(5845599));
+address constant verifier_addr = 0x0435CdB9d078c10dD7bf49838f916C1A260c8483;
 
 uint256 constant pubkey_size = 48;
 uint256 constant xmss_pubkey_size = 40; // P (20) ++ root (20)
@@ -169,8 +173,8 @@ contract MockLeanXmssVerifier {
 // leanXMSS verifier at verifier_addr. Most tests etch MockLeanXmssVerifier at
 // verifier_addr to verify the queue, fee, inhibitor, and exact STATICCALL ABI
 // contract; testRealVerifierSmoke deploys bytecode/lean-xmss/leanxmss_initcode.hex
-// through the EIP-7997 factory with salt 42 and tests a real signed proof end
-// to end.
+// through the EIP-7997 factory with verifier_salt and tests a real signed proof
+// end to end.
 abstract contract PQRegistrationTest is Test {
   bytes templateSig;
 
@@ -192,6 +196,8 @@ abstract contract PQRegistrationTest is Test {
 
   function bytecodeDir() internal pure virtual returns (string memory);
   function runtimeEnv() internal pure virtual returns (string memory);
+  function deploySalt() internal pure virtual returns (bytes32);
+  function deployAddr() internal pure virtual returns (address);
   function pqDataSize() internal pure virtual returns (uint256);
   function sweepThresholdSize() internal pure virtual returns (uint256);
   function maxPerBlock() internal pure virtual returns (uint256);
@@ -491,7 +497,7 @@ abstract contract PQRegistrationTest is Test {
 
   // testRealVerifierSmoke deploys bytecode/lean-xmss/leanxmss_initcode.hex
   // through the EIP-7997 CREATE2 factory (bytecode/factory/main.hex) with
-  // placeholder salt 42, verifies it lands at verifier_addr with runtime equal
+  // verifier_salt, verifies it lands at verifier_addr with runtime equal
   // to bytecode/lean-xmss/leanxmss.hex, and runs a real signed proof at leaf
   // 0x04030201 (big-endian 0x04030201 inside the 2264-byte signature) end
   // to end, plus negative checks on mutated fields, little-endian leaf index,
@@ -570,6 +576,21 @@ abstract contract PQRegistrationTest is Test {
     assertEq(ret, false, "expected request to fail");
     (ret,) = deployed.call{value: registration_fee, gas: request_gas}(makeRequest(0));
     assertEq(ret, true, "expected request to succeed");
+  }
+
+  // testCreate2Deployment checks that deploying ctor.hex through the EIP-7997
+  // CREATE2 factory with deploySalt() lands at deployAddr() with the expected
+  // runtime code.
+  function testCreate2Deployment() public {
+    vm.skip(vm.envExists(runtimeEnv()), "the runtime code is from the environment");
+    vm.etch(eip7997_factory, readHex("bytecode/factory/main.hex"));
+    bytes memory initcode = readHex(string.concat("bytecode/", bytecodeDir(), "/ctor.hex"));
+    (bool ok, bytes memory ret) = eip7997_factory.call(bytes.concat(deploySalt(), initcode));
+    assertTrue(ok, "EIP-7997 deployment failed");
+    assertEq(ret.length, 20, "expected 20-byte deployed address");
+    address deployed = address(bytes20(ret));
+    assertEq(deployed, deployAddr(), "unexpected EIP-7997 contract address");
+    assertEq(deployed.code, addr.code, "deployed runtime mismatch");
   }
 
   // testFeeConstant checks that every request pays the same fixed fee,
@@ -1163,6 +1184,14 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     return "PQ_VALIDATOR_REGISTRATIONS_RUNTIME";
   }
 
+  function deploySalt() internal pure override returns (bytes32) {
+    return validator_salt;
+  }
+
+  function deployAddr() internal pure override returns (address) {
+    return validator_addr;
+  }
+
   function pqDataSize() internal pure override returns (uint256) {
     return 80;
   }
@@ -1450,6 +1479,14 @@ contract PQBuilderRegistrationTest is PQRegistrationTest {
 
   function runtimeEnv() internal pure override returns (string memory) {
     return "PQ_BUILDER_REGISTRATIONS_RUNTIME";
+  }
+
+  function deploySalt() internal pure override returns (bytes32) {
+    return builder_salt;
+  }
+
+  function deployAddr() internal pure override returns (address) {
+    return builder_addr;
   }
 
   function pqDataSize() internal pure override returns (uint256) {
