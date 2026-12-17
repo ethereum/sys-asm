@@ -16,13 +16,14 @@ uint256 constant registration_fee = 0.0005 ether;
 // placeholder salt 42 (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 bytes32 constant verifier_salt = bytes32(uint256(42));
-address constant verifier_addr = 0xeee3A2906DC13c2B39F1e2E81038ED8e63ad48DF;
+address constant verifier_addr = 0x9464A3560c62D1bc311ac0c5B83b9819a34d6eA1;
 
 uint256 constant pubkey_size = 48;
 uint256 constant xmss_pubkey_size = 40; // P (20) ++ root (20)
 uint256 constant signed_size = pubkey_size + xmss_pubkey_size; // 88 bytes
+uint256 constant message_size = 40; // m0 (32) ++ 0x00 * 8
 uint256 constant proof_size = 2264; // e (4, BE) ++ R (20) ++ 80*20 ++ 32*20
-uint256 constant verifier_calldata_size = 2468; // 4 + 6*32 + 2272 (2264 padded to 32)
+uint256 constant verifier_calldata_size = 2596; // 4 + 3*32 + 96 (pk) + 96 (message) + 2304 (sig)
 uint256 constant consolidation_size = 128; // pubkey (48) ++ 0x00*32 ++ target_pubkey (48)
 uint256 constant system_call_gas_limit = 30_000_000;
 
@@ -31,14 +32,14 @@ uint256 constant system_call_gas_limit = 30_000_000;
 uint256 constant request_gas = 30_000_000;
 
 bytes32 constant pop_domain = keccak256("leanXMSS registration proof of possession v1");
-bytes4 constant verify_selector = bytes4(keccak256("verify(bytes20,bytes20,bytes32,bytes8,bytes)"));
+bytes4 constant verify_selector = bytes4(keccak256("verify(bytes,bytes,bytes)"));
 
-// Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (757 bytes).
-bytes32 constant leanxmss_runtime_codehash = 0x49146061ac8e9d1a6e6cf6e3445ab79990103d4149b1f2497d60da94f2e74fd8;
+// Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (908 bytes).
+bytes32 constant leanxmss_runtime_codehash = 0x34334d08c800f1af261fec61ad580792487f1113de46147bb9c4587a167972ac;
 
 // MockLeanXmssVerifier stands in at verifier_addr for the queue/fee/interface
 // tests. Its fallback runs under STATICCALL, checks canonical ABI encoding of
-// verify(bytes20,bytes20,bytes32,bytes8,bytes), optionally verifies an exact
+// verify(bytes,bytes,bytes), optionally verifies an exact
 // expected calldata hash, and simulates return/error modes.
 contract MockLeanXmssVerifier {
   enum Mode {
@@ -104,31 +105,42 @@ contract MockLeanXmssVerifier {
       }
     }
 
-    // Validate canonical 2468-byte ABI payload for
-    // verify(bytes20 P, bytes20 root, bytes32 m0, bytes8 m1, bytes sig).
+    // Validate canonical 2596-byte ABI payload for
+    // verify(bytes pk, bytes message, bytes sig).
     bool ok = msg.data.length == verifier_calldata_size && bytes4(msg.data[0:4]) == verify_selector;
     if (ok) {
-      bytes32 P;
-      bytes32 root;
-      bytes32 m1;
+      uint256 pkOff;
+      uint256 msgOff;
       uint256 sigOff;
+      uint256 pkLen;
+      uint256 pkPad;
+      uint256 msgLen;
+      uint256 msgTail;
       uint256 sigLen;
-      uint256 tailPad;
+      uint256 sigPad;
       assembly {
-        P := calldataload(0x04)
-        root := calldataload(0x24)
-        m1 := calldataload(0x64)
-        sigOff := calldataload(0x84)
-        sigLen := calldataload(0xa4)
-        // Bytes [2460, 2468) are the trailing 8 zero-padding bytes of sig.
-        tailPad := shr(192, calldataload(2460))
+        pkOff := calldataload(0x04)
+        msgOff := calldataload(0x24)
+        sigOff := calldataload(0x44)
+        pkLen := calldataload(0x64)
+        // Bytes [0xac, 0xc4) are the 24 zero-padding bytes of pk.
+        pkPad := shr(64, calldataload(0xac))
+        msgLen := calldataload(0xc4)
+        // Bytes [0x104, 0x124) are m1 (8 zero bytes) ++ 24 zero-padding bytes of message.
+        msgTail := calldataload(0x104)
+        sigLen := calldataload(0x124)
+        // Bytes [0xa1c, 0xa24) are the trailing 8 zero-padding bytes of sig.
+        sigPad := shr(192, calldataload(0xa1c))
       }
-      ok = uint96(uint256(P)) == 0
-        && uint96(uint256(root)) == 0
-        && m1 == bytes32(0)
-        && sigOff == 0xa0
+      ok = pkOff == 0x60
+        && msgOff == 0xc0
+        && sigOff == 0x120
+        && pkLen == xmss_pubkey_size
+        && pkPad == 0
+        && msgLen == message_size
+        && msgTail == 0
         && sigLen == proof_size
-        && tailPad == 0;
+        && sigPad == 0;
     }
 
     bytes32 expected = expectedCalldataHash;
@@ -362,8 +374,8 @@ abstract contract PQRegistrationTest is Test {
   // --------------------------------------------------------------------------
 
   // testVerifierCalldata verifies that the contract forwards the exact
-  // canonical 2468-byte ABI encoding of
-  // verify(P, root, m0, 0, sig) to verifier_addr across distinct keys,
+  // canonical 2596-byte ABI encoding of
+  // verify(pk, message, sig) to verifier_addr across distinct keys,
   // big-endian leaf indices (0, 0x04030201, 0xffffffff), unique full
   // signatures, and chain ids.
   function testVerifierCalldata() public {
@@ -1005,15 +1017,15 @@ abstract contract PQRegistrationTest is Test {
     }
   }
 
-  // expectedVerifierCalldata computes the canonical 2468-byte ABI payload that
+  // expectedVerifierCalldata computes the canonical 2596-byte ABI payload that
   // the registration contract must send to verifier_addr for req on the current
   // chain.
   function expectedVerifierCalldata(bytes memory req) internal view returns (bytes memory) {
-    bytes20 P = bytes20(slice(req, pubkey_size, 20));
-    bytes20 root = bytes20(slice(req, pubkey_size + 20, 20));
+    bytes memory pk = slice(req, pubkey_size, xmss_pubkey_size);
     bytes32 m0 = keccak256(abi.encodePacked(pop_domain, vm.getChainId(), slice(req, 0, signed_size)));
+    bytes memory message = abi.encodePacked(m0, bytes8(0));
     bytes memory sig = slice(req, inputSize(), proof_size);
-    return abi.encodeWithSelector(verify_selector, P, root, m0, bytes8(0), sig);
+    return abi.encodeWithSelector(verify_selector, pk, message, sig);
   }
 
   // send calls the contract from the given address, with the given value. A

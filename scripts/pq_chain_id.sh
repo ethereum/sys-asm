@@ -5,11 +5,11 @@
 #     ./scripts/pq_chain_id.sh
 #
 # A proof of possession signs the chain id as a 32-byte word (m0 in the
-# verifier ABI at calldata offset 0x44). The tests of test/PQRegistration.t.sol
+# verifier ABI at calldata offset 0xe4). The tests of test/PQRegistration.t.sol
 # can't run on a chain with an id of 2^64 or more, since forge doesn't take
 # one, and geth's `evm` does. This script runs each contract on a chain whose
 # 32-byte id ends with the 8-byte id `narrow`, with a minimal mock verifier at
-# VERIFIER that returns 1 iff m0 (calldataload(0x44)) matches an expected hash:
+# VERIFIER that returns 1 iff m0 (calldataload(0xe4)) matches an expected hash:
 #
 #  - With expected_m0(wide), the contract must accept and queue the request.
 #  - With expected_m0(narrow), the contract must revert (catching any contract
@@ -33,7 +33,7 @@ fi
 sender=0x00000000000000000000000000000000000000f1
 # The address that `evm run` puts the code at.
 receiver=0x0000000000000000000000007265636569766572
-verifier=0xeee3A2906DC13c2B39F1e2E81038ED8e63ad48DF
+verifier=0x9464A3560c62D1bc311ac0c5B83b9819a34d6eA1
 tail_slot=0x0000000000000000000000000000000000000000000000000000000000000003
 
 # Two chain ids: narrow fits in 8 bytes; wide is 32 bytes ending with narrow.
@@ -64,10 +64,10 @@ fail() {
 chain=$(echo "ibase=16; $(echo "$wide" | tr a-f A-F)" | BC_LINE_LENGTH=0 bc)
 
 # Build minimal verifier bytecode:
-#   PUSH1 0x44; CALLDATALOAD; PUSH32 <expected_m0>; EQ; PUSH0; MSTORE; PUSH1 0x20; PUSH0; RETURN
+#   PUSH1 0xe4; CALLDATALOAD; PUSH32 <expected_m0>; EQ; PUSH0; MSTORE; PUSH1 0x20; PUSH0; RETURN
 make_genesis() {
   local expected_m0=${1#0x}
-  local verifier_code="0x6044357f${expected_m0}145f5260205ff3"
+  local verifier_code="0x60e4357f${expected_m0}145f5260205ff3"
   cat > "$tmp/genesis.json" <<EOF
 {
   "config": {
