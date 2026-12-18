@@ -13,8 +13,8 @@
 ;;; starting at proof_offset.
 
 ;;; EIP-7997 CREATE2 deployment address for bytecode/lean-xmss/leanxmss_initcode.hex
-;;; with salt 5845599 (see scripts/pq_verifier_addr.sh).
-#define VERIFIER = address(0x0435cdb9d078c10dd7bf49838f916c1a260c8483)
+;;; with salt 4534532 (see scripts/pq_verifier_addr.sh).
+#define VERIFIER = address(0x0cc36c0aa52cc161764d31117a4a957e150c8483)
 
 #define POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1")
 #define VERIFY_SELECTOR = selector("verify(bytes,bytes,bytes)")
