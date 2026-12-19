@@ -1,10 +1,10 @@
 #!/bin/bash
 # Computes the EIP-7997 CREATE2 deployment address for the vendored leanXMSS
 # verifier initcode (bytecode/lean-xmss/leanxmss_initcode.hex) and a salt
-# (default: 4534532).
+# (default: 8465200).
 #
 # Usage:
-#   ./scripts/pq_verifier_addr.sh                    # print address for salt 4534532
+#   ./scripts/pq_verifier_addr.sh                    # print address for salt 8465200
 #   ./scripts/pq_verifier_addr.sh <salt> [initcode]  # print address for custom salt/file
 #   ./scripts/pq_verifier_addr.sh --check            # verify address wired in repo matches
 #
@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 
 # EIP-7997 deterministic CREATE2 factory address (see src/factory/main.eas).
 FACTORY=0x4e59b44847b379578588920cA78FbF26c0B4956C
-DEFAULT_SALT=4534532
+DEFAULT_SALT=8465200
 DEFAULT_INITCODE=bytecode/lean-xmss/leanxmss_initcode.hex
 
 compute_addr() {
