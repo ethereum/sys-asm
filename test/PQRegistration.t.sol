@@ -15,12 +15,12 @@ uint256 constant registration_fee = 0.0005 ether;
 // EIP-7997 CREATE2 deployment salts and addresses for the EIP-8483 contracts
 // (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-bytes32 constant validator_salt = bytes32(uint256(20016546));
-address constant validator_addr = 0x8874C93c00294137fc7f76089058d1cdf40A8483;
-bytes32 constant builder_salt = bytes32(uint256(11116990));
-address constant builder_addr = 0xB02e5E352e1aBbD14eBB6968110CAc90270b8483;
-bytes32 constant verifier_salt = bytes32(uint256(5845599));
-address constant verifier_addr = 0x0435CdB9d078c10dD7bf49838f916C1A260c8483;
+bytes32 constant validator_salt = bytes32(uint256(17684));
+address constant validator_addr = 0x7c9E2973E450752E5b2F0706d7Ecb59f3E0a8483;
+bytes32 constant builder_salt = bytes32(uint256(18423281));
+address constant builder_addr = 0x076CDaD3008FC34541d5A782243F45eED10b8483;
+bytes32 constant verifier_salt = bytes32(uint256(8465200));
+address constant verifier_addr = 0xF6CC809047689a1aDf3cee4F53D6F1aA980c8483;
 
 uint256 constant pubkey_size = 48;
 uint256 constant xmss_pubkey_size = 40; // P (20) ++ root (20)
@@ -38,8 +38,8 @@ uint256 constant request_gas = 30_000_000;
 bytes32 constant pop_domain = keccak256("leanXMSS registration proof of possession v1");
 bytes4 constant verify_selector = bytes4(keccak256("verify(bytes,bytes,bytes)"));
 
-// Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (908 bytes).
-bytes32 constant leanxmss_runtime_codehash = 0x34334d08c800f1af261fec61ad580792487f1113de46147bb9c4587a167972ac;
+// Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (780 bytes).
+bytes32 constant leanxmss_runtime_codehash = 0xd3ac6a26159bcd73f8cca31bc226f7d03d16c3ade23630c7f7f2073e1a85a560;
 
 // MockLeanXmssVerifier stands in at verifier_addr for the queue/fee/interface
 // tests. Its fallback runs under STATICCALL, checks canonical ABI encoding of
