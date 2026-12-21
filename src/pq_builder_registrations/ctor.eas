@@ -1,7 +1,14 @@
 ;;; Constructor for the builder PQ material registration request contract.
 ;;;
-;;; Writes no storage so the inhibitor slot starts at zero and requests can be
-;;; queued as soon as the contract is deployed.
+;;; Non-payable (reverts if called with value) and writes no storage so the
+;;; inhibitor slot starts at zero and requests can be queued as soon as the
+;;; contract is deployed.
+
+#pragma target "prague"
+
+    ;; Reject non-zero callvalue.
+    callvalue            ; [val]
+    jumpi @revert        ; []
 
     ;; Copy and return the runtime code.
     push len(code)       ; [len]
@@ -11,5 +18,10 @@
     codecopy             ; [len]
     push 0               ; [ptr, len]
     return               ; []
+
+revert:                  ; []
+    push 0               ; [size]
+    push 0               ; [offset, size]
+    revert               ; []
 
 #bytes code: assemble("main.eas")

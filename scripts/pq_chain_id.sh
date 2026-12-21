@@ -41,17 +41,16 @@ narrow=0000000000000000000000000000000000000000000000008102030405060708
 wide=112233445566778899aabbccddeeff0011223344556677888102030405060708
 
 # Deterministic request fields: bls_pubkey (48B), xmss_pubkey (40B), validator
-# unsigned pq_data (40B), sweep_threshold (2B LE), and 2264B signature starting
+# unsigned pq_data (40B), sweep_threshold (2B BE), and 2264B signature starting
 # with 4-byte big-endian leaf index 0x04030201 (04030201).
 bls_pubkey=101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 xmss_pubkey=13bb18d4663ae8bc58922b2bcf11cff836e39612d7e6afff441b6fdebfc11cc6d2ba243268311bd9
 extra_pq=a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8
-sweep_threshold=3412
+sweep_threshold=1234
 sig="04030201$(printf 'ab%.0s' $(seq 1 2260))"
 
-pop_domain=$(cast keccak "leanXMSS registration proof of possession v1")
-m0_wide=$(cast keccak "0x${pop_domain#0x}${wide}${bls_pubkey}${xmss_pubkey}")
-m0_narrow=$(cast keccak "0x${pop_domain#0x}${narrow}${bls_pubkey}${xmss_pubkey}")
+validator_pop_domain=$(cast keccak "leanXMSS validator registration proof of possession v1")
+builder_pop_domain=$(cast keccak "leanXMSS builder registration proof of possession v1")
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -122,9 +121,22 @@ run() {
 }
 
 for role in validator builder; do
+  if [ "$role" = validator ]; then
+    pop_domain=$validator_pop_domain
+    other_domain=$builder_pop_domain
+  else
+    pop_domain=$builder_pop_domain
+    other_domain=$validator_pop_domain
+  fi
+  m0_wide=$(cast keccak "0x${pop_domain#0x}${wide}${bls_pubkey}${xmss_pubkey}")
+  m0_narrow=$(cast keccak "0x${pop_domain#0x}${narrow}${bls_pubkey}${xmss_pubkey}")
+  m0_other=$(cast keccak "0x${other_domain#0x}${wide}${bls_pubkey}${xmss_pubkey}")
+
   result=$(run "$role" "$m0_wide")
   [ "$result" = registered ] || fail "$role: expected 32-byte chain id 0x$wide to register: $result"
   result=$(run "$role" "$m0_narrow")
   [ "$result" = reverted ] || fail "$role: expected truncated 8-byte chain id to revert: $result"
+  result=$(run "$role" "$m0_other")
+  [ "$result" = reverted ] || fail "$role: expected opposite-role PoP domain to revert: $result"
   echo "$role: ok"
 done
