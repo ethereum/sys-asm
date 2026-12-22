@@ -46,3 +46,7 @@ jobs:
         run: |
           make test
         id: test
+
+      - name: Check that the PQ contracts hash the chain id as 32 bytes
+        run: |
+          ./scripts/pq_chain_id.sh
