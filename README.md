@@ -55,6 +55,18 @@ You can also use the `forge` tool directly, but be aware that tests rely on the
 bytecode created by `make build`, so you must recompile the contracts before running
 tests.
 
+## Draft PQ key registry
+
+The [registry runtime](src/pq_registry/main.eas) exposes `getValue(bytes)`,
+`setValue(bytes,bytes)`, and `setAuthority(address,bool)` through canonical
+Solidity ABI calls. Keys and values are 40 bytes each. Reads are public.
+Authorized writers can replace a value or clear it by writing zero.
+The system caller manages write access and is authorized by the
+[constructor](src/pq_registry/ctor.eas).
+
+This is a draft with no assigned deployment address. Run
+`make build && forge test --match-contract PQRegistryTest` to test it.
+
 ## Deployment
 
 System contracts are typically deployed using [Nick's method][nm] for predictable

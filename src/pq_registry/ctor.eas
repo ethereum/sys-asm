@@ -1,0 +1,61 @@
+;;; PQ key registry constructor. Takes no ABI arguments.
+;;;
+;;; Reject ETH. Initialize the authority slot for SYSTEM to its raw address:
+;;; keccak256(AUTHORITY_DOMAIN || SYSTEM[20]) -> uint160(SYSTEM).
+;;; Memory [0, 52) holds the hash preimage and is then reused for the runtime.
+;;; The code after the constructor is assembled from main.eas and returned
+;;; verbatim as the deployed contract.
+;;; Inline notes show the stack after each step, top first. On a write,
+;;; braces show live memory, omitting regions no longer needed.
+#pragma target "shanghai" ; EVM target.
+
+#define SCRATCH = 0     ; Hash and runtime copy buffer offset.
+#define ZERO = 0        ; Empty revert size and offset.
+#define WORD_BYTES = 32 ; Width of the authority domain hash.
+#define ADDRESS_BYTES = 20 ; Width of the system caller's address.
+#define BITS_PER_BYTE = 8 ; Width of one byte.
+#define ADDRESS_SHIFT = (WORD_BYTES - ADDRESS_BYTES) * BITS_PER_BYTE
+;;; ADDRESS_SHIFT left-aligns the address for the hash preimage.
+#define AUTH_HASH_BYTES = WORD_BYTES + ADDRESS_BYTES ; Domain and address.
+#define SYSTEM = 0xfffffffffffffffffffffffffffffffffffffffe ; System.
+#define AUTHORITY_DOMAIN = .keccak256("PQ validator registry authority") ; Salt
+
+;;; [] {}
+    ;; The constructor accepts no ETH.
+    callvalue           ; [eth]
+    jumpi @revert_empty ; []
+
+    ;; Build the preimage for the system caller's authority slot.
+    push AUTHORITY_DOMAIN ; [domain]
+    push SCRATCH        ; [off, domain]
+    mstore              ; [] {0x00=domain}
+    push SYSTEM         ; [authority]
+    dup1                ; [authority, authority]
+    push ADDRESS_SHIFT  ; [shift, authority, authority]
+    shl                 ; [auth_left, authority]
+    push WORD_BYTES     ; [off, auth_left, authority]
+    mstore              ; [authority] {0x00=domain,0x20=auth_left}
+
+    ;; Store the system address in its own authority slot.
+    push AUTH_HASH_BYTES ; [length, authority]
+    push SCRATCH        ; [off, length, authority]
+    keccak256           ; [slot, authority]
+    sstore              ; []
+
+    ;; Copy the embedded runtime and return it as deployed code.
+    push len(runtime)   ; [length]
+    dup1                ; [length, length]
+    push @runtime       ; [code, length, length]
+    push SCRATCH        ; [dst, code, length, length]
+    codecopy            ; [length] {0x00=runtime}
+    push SCRATCH        ; [dst, length]
+    return              ; []
+
+;;; Reject value sent during deployment.
+;;; [] {}
+revert_empty:
+    push ZERO           ; [size]
+    push ZERO           ; [off, size]
+    revert              ; []
+
+#bytes runtime: .assemble("main.eas") ; Embedded runtime.
