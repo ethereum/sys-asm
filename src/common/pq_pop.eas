@@ -34,7 +34,8 @@
 ;;; VerifyProofOfPossession computes the PoP message hash, ABI-encodes
 ;;; verify(pk, message, sig), calls the VERIFIER.
 ;;;
-;;; This leaves 0 on the stack if the signature is valid, and 1 otherwise.
+;;; This leaves 0 on the stack if the signature is valid, and a non-zero value
+;;; otherwise.
 ;;;
 ;;; Assumes memory past 0x98 has not been written (pk padding at 0xac..0xc4,
 ;;; m1 and message padding at 0x104..0x124, and sig padding at 0xa1c..0xa24

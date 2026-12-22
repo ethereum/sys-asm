@@ -6,19 +6,19 @@ import {Vm} from "forge-std/Vm.sol";
 
 // Slot 0 holds the inhibitor while the queue is disabled, and zero otherwise.
 // Slot 1 is unused so the queue starts at the same slot as in the other
-// request contracts. Every request pays the fixed registration_fee.
+// request contracts. Both contracts charge no fee (msg.value == 0) and have no
+// fee getter.
 uint256 constant inhibitor_slot = 0;
 uint256 constant unused_slot = 1;
 uint256 constant inhibitor = type(uint256).max;
-uint256 constant registration_fee = 0.0005 ether;
 
 // EIP-7997 CREATE2 deployment salts and addresses for the EIP-8483 contracts
 // (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-bytes32 constant validator_salt = bytes32(uint256(23915169));
-address constant validator_addr = 0x14Ea4dB5DD0c2B6ff69d035337eCE4F26D0A8483;
-bytes32 constant builder_salt = bytes32(uint256(21560555));
-address constant builder_addr = 0xd69956ACc2166e282aF90e687E61Dbc9B20b8483;
+bytes32 constant validator_salt = bytes32(uint256(79058036));
+address constant validator_addr = 0x49712d0f0EB49256e45299F9b50F1Df6080A8483;
+bytes32 constant builder_salt = bytes32(uint256(58387999));
+address constant builder_addr = 0x6314E499445033fc9Cd5facdde35275e550B8483;
 bytes32 constant verifier_salt = bytes32(uint256(8465200));
 address constant verifier_addr = 0xF6CC809047689a1aDf3cee4F53D6F1aA980c8483;
 
@@ -43,7 +43,7 @@ bytes4 constant verify_selector = bytes4(keccak256("verify(bytes,bytes,bytes)"))
 // Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (780 bytes).
 bytes32 constant leanxmss_runtime_codehash = 0xd3ac6a26159bcd73f8cca31bc226f7d03d16c3ade23630c7f7f2073e1a85a560;
 
-// MockLeanXmssVerifier stands in at verifier_addr for the queue/fee/interface
+// MockLeanXmssVerifier stands in at verifier_addr for the queue/value/interface
 // tests. Its fallback runs under STATICCALL, checks canonical ABI encoding of
 // verify(bytes,bytes,bytes), optionally verifies an exact
 // expected calldata hash, and simulates return/error modes.
@@ -173,7 +173,7 @@ contract MockLeanXmssVerifier {
 //
 // Both contracts verify proofs of possession by STATICCALLing the standalone
 // leanXMSS verifier at verifier_addr. Most tests etch MockLeanXmssVerifier at
-// verifier_addr to verify the queue, fee, inhibitor, and exact STATICCALL ABI
+// verifier_addr to verify the queue, value, inhibitor, and exact STATICCALL ABI
 // contract; testRealVerifierSmoke deploys bytecode/lean-xmss/leanxmss_initcode.hex
 // through the EIP-7997 factory with verifier_salt and tests a real signed proof
 // end to end.
@@ -233,20 +233,21 @@ abstract contract PQRegistrationTest is Test {
   function testInvalidRequest() public {
     bytes memory req = makeRequest(0);
 
-    checkRejected(address(this), hex"1234", registration_fee, "request too small");
-    checkRejected(address(this), slice(req, 0, inputSize()), registration_fee, "input without the proof");
-    checkRejected(address(this), slice(req, inputSize(), proof_size), registration_fee, "proof without the input");
-    checkRejected(address(this), slice(req, 0, req.length - 1), registration_fee, "one byte short");
-    checkRejected(address(this), bytes.concat(req, hex"00"), registration_fee, "one byte long");
-    checkRejected(address(this), bytes.concat(hex"deadbeef", req), registration_fee, "ABI-style call (4-byte selector prefix)");
-    checkRejected(address(this), req, 0, "zero fee");
-    checkRejected(address(this), req, registration_fee - 1, "fee too small");
-    checkRejected(address(this), req, registration_fee + 1, "fee too large");
-    checkRejected(address(this), req, 1 ether, "large overpayment");
+    checkRejected(address(this), "", 0, "empty calldata");
+    checkRejected(address(this), hex"1234", 0, "request too small");
+    checkRejected(address(this), slice(req, 0, inputSize()), 0, "input without the proof");
+    checkRejected(address(this), slice(req, inputSize(), proof_size), 0, "proof without the input");
+    checkRejected(address(this), slice(req, 0, req.length - 1), 0, "one byte short");
+    checkRejected(address(this), bytes.concat(req, hex"00"), 0, "one byte long");
+    checkRejected(address(this), bytes.concat(hex"deadbeef", req), 0, "ABI-style call (4-byte selector prefix)");
+    checkRejected(address(this), req, 1, "1 wei value");
+    checkRejected(address(this), req, 0.0005 ether, "0.0005 ether value");
+    checkRejected(address(this), req, 1 ether, "1 ether value");
 
     assertStorage(inhibitor_slot, 0, "expected inhibitor slot unchanged");
     assertStorage(unused_slot, 0, "expected unused slot unchanged");
     assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
+    assertEq(addr.balance, 0, "expected zero contract balance");
   }
 
   // testRequest verifies a single request is accepted, logged (with big-endian
@@ -264,10 +265,10 @@ abstract contract PQRegistrationTest is Test {
       log0(add(logRecord, 32), mload(logRecord))
     }
 
-    addRequest(address(this), req, registration_fee);
+    addRequest(address(this), req);
     assertStorage(inhibitor_slot, 0, "a request changed the inhibitor slot");
     assertStorage(unused_slot, 0, "a request changed the unused slot");
-    assertEq(addr.balance, registration_fee, "the contract keeps the fee");
+    assertEq(addr.balance, 0, "expected zero contract balance");
 
     // Nothing is written past the request's slots. When dataSize is not a
     // multiple of 32, trailing bytes in the last slot must be zero (no proof
@@ -286,7 +287,7 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(queue_tail_slot, 0, "expected queue tail reset");
     assertStorage(inhibitor_slot, 0, "expected inhibitor slot zero");
     assertStorage(unused_slot, 0, "expected unused slot zero");
-    assertEq(getCurrentFee(), registration_fee, "unexpected fee");
+    checkRejected(address(this), "", 0, "empty calldata must revert");
   }
 
   // testRequestRecordsCaller verifies the recorded source_address is the
@@ -294,21 +295,53 @@ abstract contract PQRegistrationTest is Test {
   function testRequestRecordsCaller() public {
     address caller = 0xCAfEcAfeCAfECaFeCaFecaFecaFECafECafeCaFe;
     bytes memory req = makeRequest(2);
-    addRequest(caller, req, registration_fee);
+    addRequest(caller, req);
 
     bytes memory out = systemCall();
     assertEq(address(bytes20(slice(out, 0, 20))), caller, "source_address must be the caller");
     assertEq(out, makeDequeueRecord(caller, req), "unexpected dequeued record");
   }
 
-  // testOverpaymentRejected verifies that sending more than the exact fixed fee
-  // reverts with no storage writes, no logs, and no balance kept.
-  function testOverpaymentRejected() public {
+  // testNonZeroValueRejected verifies that sending any non-zero ETH value
+  // reverts with empty data, no storage reads/writes (callvalue is checked
+  // before reading slot 0), no logs, and no balance kept across registration,
+  // empty calldata, and invalid calldata lengths.
+  function testNonZeroValueRejected() public {
     bytes memory req = makeRequest(0);
-    checkRejected(address(this), req, registration_fee + 1, "fee + 1 wei must revert");
-    checkRejected(address(this), req, registration_fee + 5, "fee + 5 wei must revert");
-    checkRejected(address(this), req, 1 ether, "1 ether overpayment must revert");
-    assertEq(addr.balance, 0, "contract must not retain overpaid value");
+    uint256[3] memory badValues = [uint256(1), 0.0005 ether, 1 ether];
+    for (uint256 i = 0; i < badValues.length; i++) {
+      uint256 val = badValues[i];
+      bytes[4] memory inputs = [req, bytes(""), bytes(hex"1234"), slice(req, 0, req.length - 1)];
+      for (uint256 j = 0; j < inputs.length; j++) {
+        vm.record();
+        checkRejected(address(this), inputs[j], val, "non-zero value must revert");
+        (bytes32[] memory reads,) = vm.accesses(addr);
+        assertEq(reads.length, 0, "non-zero value revert must not read storage");
+      }
+    }
+    assertEq(addr.balance, 0, "contract must not retain any ETH");
+  }
+
+  // testEmptyCalldataRejected verifies that empty calldata from any non-system
+  // caller reverts with empty data, with zero or non-zero value, whether the
+  // inhibitor is clear or set (there is no fee getter).
+  function testEmptyCalldataRejected() public {
+    uint256[4] memory values = [uint256(0), 1, 0.0005 ether, 1 ether];
+    for (uint256 i = 0; i < values.length; i++) {
+      checkRejected(address(this), "", values[i], "empty calldata must revert while queue is open");
+    }
+    (bool ok, bytes memory ret) = addr.staticcall{gas: request_gas}("");
+    assertFalse(ok, "empty staticcall must revert while queue is open");
+    assertEq(ret.length, 0, "empty staticcall must return empty data");
+
+    vm.store(addr, bytes32(inhibitor_slot), bytes32(inhibitor));
+    for (uint256 i = 0; i < values.length; i++) {
+      checkRejected(address(this), "", values[i], "empty calldata must revert while queue is inhibited");
+    }
+    (ok, ret) = addr.staticcall{gas: request_gas}("");
+    assertFalse(ok, "empty staticcall must revert while queue is inhibited");
+    assertEq(ret.length, 0, "empty staticcall must return empty data while inhibited");
+    assertEq(addr.balance, 0, "contract must not retain any ETH");
   }
 
   // testRequestWrites checks that a request writes only the queue tail and its
@@ -319,7 +352,7 @@ abstract contract PQRegistrationTest is Test {
       bytes memory req = makeRequest(i);
       vm.record();
       vm.recordLogs();
-      (bool ret,) = send(address(this), req, registration_fee);
+      (bool ret,) = send(address(this), req, 0);
       assertEq(ret, true, "expected call to succeed");
 
       uint256 first = queue_storage_offset + i * slotsPerItem();
@@ -329,8 +362,6 @@ abstract contract PQRegistrationTest is Test {
         assertTrue(slot == queue_tail_slot || (slot >= first && slot < first + slotsPerItem()), "unexpected slot written");
       }
 
-      // EIP-7708 also logs the transfer of the fee, so only the logs of the
-      // contract are counted.
       Vm.Log[] memory logs = vm.getRecordedLogs();
       uint256 count = 0;
       for (uint256 l = 0; l < logs.length; l++) {
@@ -345,13 +376,14 @@ abstract contract PQRegistrationTest is Test {
     }
   }
 
-  // testRequestSize checks that invalid calldata sizes are rejected. (Note:
-  // makeRequest(0) has non-zero pq_data[0:32], so 128 bytes also reverts on
-  // the validator consolidation path.)
+  // testRequestSize checks that invalid calldata sizes (including 0) are
+  // rejected. (Note: makeRequest(0) has non-zero pq_data[0:32], so 128 bytes
+  // also reverts on the validator consolidation path.)
   function testRequestSize() public {
     bytes memory req = makeRequest(0);
-    uint256[9] memory sizes = [
-      uint256(1),
+    uint256[10] memory sizes = [
+      uint256(0),
+      1,
       20,
       pubkey_size,
       signed_size,
@@ -367,16 +399,17 @@ abstract contract PQRegistrationTest is Test {
       for (uint256 k = 0; k < copyLen; k++) {
         data[k] = req[k];
       }
-      checkRejected(address(this), data, registration_fee, "unexpected size accepted");
       checkRejected(address(this), data, 0, "unexpected size accepted with zero value");
+      checkRejected(address(this), data, 1, "unexpected size accepted with 1 wei");
+      checkRejected(address(this), data, 0.0005 ether, "unexpected size accepted with 0.0005 ether");
     }
   }
 
-  // testFuzzRequestSize rejects any non-empty registration-prefixed calldata
-  // whose length differs from REQUEST_SIZE.
+  // testFuzzRequestSize rejects any registration-prefixed calldata (including
+  // empty calldata) whose length differs from REQUEST_SIZE.
   function testFuzzRequestSize(uint256 x, uint256 size) public {
     bytes memory req = makeRequest(x);
-    size = bound(size, 1, 4 * req.length);
+    size = bound(size, 0, 4 * req.length);
     vm.assume(size != req.length);
     if (size > req.length) {
       req = bytes.concat(req, new bytes(size - req.length));
@@ -384,8 +417,9 @@ abstract contract PQRegistrationTest is Test {
     assembly ("memory-safe") {
       mstore(req, size)
     }
-    assertTrue(reverts(req, registration_fee), "expected request to fail");
-    assertTrue(reverts(req, 0), "expected calldata with no value to fail");
+    assertTrue(reverts(req, 0), "expected request with zero value to fail");
+    assertTrue(reverts(req, 1), "expected request with 1 wei to fail");
+    assertTrue(reverts(req, 0.0005 ether), "expected request with 0.0005 ether to fail");
   }
 
   // --------------------------------------------------------------------------
@@ -412,11 +446,11 @@ abstract contract PQRegistrationTest is Test {
 
       mockVerifier().setExpectedCalldataHash(keccak256(expectedCd));
       vm.expectCall(verifier_addr, 0, expectedCd);
-      addRequest(sender(i), req, registration_fee);
+      addRequest(sender(i), req);
 
       // A single-byte mismatch in expected calldata must be detected.
       mockVerifier().setExpectedCalldataHash(keccak256(flip(expectedCd, 100)));
-      checkRejected(sender(i), req, registration_fee, "mismatched verifier calldata should fail");
+      checkRejected(sender(i), req, 0, "mismatched verifier calldata should fail");
     }
     mockVerifier().setExpectedCalldataHash(bytes32(0));
   }
@@ -435,7 +469,7 @@ abstract contract PQRegistrationTest is Test {
     ];
     for (uint256 i = 0; i < modes.length; i++) {
       mockVerifier().setMode(modes[i]);
-      checkRejected(address(this), req, registration_fee, "verifier rejection must revert request");
+      checkRejected(address(this), req, 0, "verifier rejection must revert request");
     }
   }
 
@@ -444,7 +478,7 @@ abstract contract PQRegistrationTest is Test {
   // reverts the registration.
   function testVerifierEmptyAccount() public {
     vm.etch(verifier_addr, "");
-    checkRejected(address(this), makeRequest(0), registration_fee, "empty verifier must revert request");
+    checkRejected(address(this), makeRequest(0), 0, "empty verifier must revert request");
   }
 
   // testVerifierMalformedReturn checks that any return other than the exact
@@ -464,7 +498,7 @@ abstract contract PQRegistrationTest is Test {
     ];
     for (uint256 i = 0; i < badReturns.length; i++) {
       mockVerifier().setCustomReturn(badReturns[i]);
-      checkRejected(address(this), req, registration_fee, "malformed verifier return must revert");
+      checkRejected(address(this), req, 0, "malformed verifier return must revert");
     }
   }
 
@@ -477,11 +511,10 @@ abstract contract PQRegistrationTest is Test {
     uint256 balance = addr.balance;
     vm.record();
     vm.recordLogs();
-    vm.deal(address(this), registration_fee);
     // StateChangeDuringStaticCall consumes all gas forwarded to the subcall
     // (63/64 of the frame), so we check revert/no-effects directly instead of
     // send()'s < request_gas/2 heuristic.
-    (bool ret, bytes memory out) = addr.call{value: registration_fee, gas: 1_000_000}(req);
+    (bool ret, bytes memory out) = addr.call{gas: 1_000_000}(req);
     assertEq(ret, false, "verifier sstore must fail under STATICCALL");
     assertEq(out.length, 0, "expected no return data");
     assertEq(vm.load(verifier_addr, bytes32(uint256(0xff))), bytes32(0), "verifier storage must stay unchanged");
@@ -491,8 +524,9 @@ abstract contract PQRegistrationTest is Test {
     assertEq(addr.balance, balance, "expected balance unchanged");
   }
 
-  // testVerifierNotCalledOnEarlyReject checks that inhibited queue, wrong size,
-  // underpayment, and overpayment all revert before invoking the verifier.
+  // testVerifierNotCalledOnEarlyReject checks that non-zero value, empty
+  // calldata, wrong size, and inhibited queue all revert before invoking the
+  // verifier.
   function testVerifierNotCalledOnEarlyReject() public {
     bytes memory req = makeRequest(0);
     mockVerifier().setMode(MockLeanXmssVerifier.Mode.Accept);
@@ -500,19 +534,22 @@ abstract contract PQRegistrationTest is Test {
     // Counted expectCall applies across all calls below: none may call verifier_addr.
     vm.expectCall(verifier_addr, bytes(""), 0);
 
-    // Insufficient fee.
-    checkRejected(address(this), req, registration_fee - 1, "insufficient fee");
+    // Non-zero value.
+    checkRejected(address(this), req, 1, "non-zero value (1 wei)");
+    checkRejected(address(this), req, 0.0005 ether, "non-zero value (0.0005 ether)");
+    checkRejected(address(this), req, 1 ether, "non-zero value (1 ether)");
 
-    // Overpayment.
-    checkRejected(address(this), req, registration_fee + 1, "overpaid fee (+1)");
-    checkRejected(address(this), req, 1 ether, "overpaid fee (1 ether)");
+    // Empty calldata.
+    checkRejected(address(this), "", 0, "empty calldata");
+    checkRejected(address(this), "", 1, "empty calldata with value");
 
     // Wrong calldata size.
-    checkRejected(address(this), slice(req, 0, req.length - 1), registration_fee, "short calldata");
+    checkRejected(address(this), slice(req, 0, req.length - 1), 0, "short calldata");
 
     // Inhibitor active.
     vm.store(addr, bytes32(inhibitor_slot), bytes32(inhibitor));
-    checkRejected(address(this), req, registration_fee, "inhibited queue");
+    checkRejected(address(this), req, 0, "inhibited queue");
+    checkRejected(address(this), req, 1, "inhibited queue with value");
   }
 
   // testRealVerifierSmoke deploys bytecode/lean-xmss/leanxmss_initcode.hex
@@ -527,7 +564,7 @@ abstract contract PQRegistrationTest is Test {
     vm.chainId(31337);
 
     bytes memory req = smokeRequest();
-    addRequest(address(this), req, registration_fee);
+    addRequest(address(this), req);
     assertEq(systemCall(), makeDequeueRecord(address(this), req), "unexpected smoke record");
 
     // Single-bit flips across bls_pubkey, P, root, all 4 bytes of the
@@ -549,7 +586,7 @@ abstract contract PQRegistrationTest is Test {
       inputSize() + 1624
     ];
     for (uint256 i = 0; i < flipOffsets.length; i++) {
-      checkRejected(address(this), flip(req, flipOffsets[i]), registration_fee, "mutated smoke proof must fail");
+      checkRejected(address(this), flip(req, flipOffsets[i]), 0, "mutated smoke proof must fail");
     }
 
     // Swapping the 4-byte leaf index from big-endian (04030201) to
@@ -559,7 +596,7 @@ abstract contract PQRegistrationTest is Test {
     leLeafReq[inputSize() + 1] = 0x02;
     leLeafReq[inputSize() + 2] = 0x03;
     leLeafReq[inputSize() + 3] = 0x04;
-    checkRejected(address(this), leLeafReq, registration_fee, "little-endian leaf index must fail");
+    checkRejected(address(this), leLeafReq, 0, "little-endian leaf index must fail");
 
     // Swapping the 40-byte public key from P || root to root || P must fail verification.
     bytes memory swappedPkReq = bytes.concat(req);
@@ -567,11 +604,11 @@ abstract contract PQRegistrationTest is Test {
       swappedPkReq[pubkey_size + k] = req[pubkey_size + 20 + k];
       swappedPkReq[pubkey_size + 20 + k] = req[pubkey_size + k];
     }
-    checkRejected(address(this), swappedPkReq, registration_fee, "swapped P/root public key must fail");
+    checkRejected(address(this), swappedPkReq, 0, "swapped P/root public key must fail");
 
     // Wrong chain id changes m0 and must fail verification.
     vm.chainId(1);
-    checkRejected(address(this), req, registration_fee, "wrong chain id must fail");
+    checkRejected(address(this), req, 0, "wrong chain id must fail");
   }
 
   // testLegacyDomainProofRejected retains the devnet-1 shared-domain smoke
@@ -591,31 +628,35 @@ abstract contract PQRegistrationTest is Test {
     // Rule out early rejection: the contract must call verifier_addr with its
     // own role domain and revert when the verifier returns false.
     vm.expectCall(verifier_addr, 0, expectedVerifierCalldata(legacyReq));
-    checkRejected(address(this), legacyReq, registration_fee, "legacy shared-domain proof must be rejected");
+    checkRejected(address(this), legacyReq, 0, "legacy shared-domain proof must be rejected");
   }
 
   // --------------------------------------------------------------------------
-  // deployment, constant fee and queue draining ------------------------------
+  // deployment, zero fee and queue draining ----------------------------------
   // --------------------------------------------------------------------------
 
   // testDeployment checks that the constructor is non-payable, deploys the
   // runtime code and writes no storage, so the inhibitor slot is zero and the
-  // contract takes requests for the exact fixed fee as soon as it is deployed.
+  // contract takes zero-value requests as soon as it is deployed while
+  // rejecting empty calldata and any non-zero value.
   function testDeployment() public {
     vm.skip(vm.envExists(runtimeEnv()), "the runtime code is from the environment");
     bytes memory initcode = readHex(string.concat("bytecode/", bytecodeDir(), "/ctor.hex"));
 
     // Non-payable constructor must reject any non-zero value.
-    uint256[3] memory badValues = [uint256(1), registration_fee, 1 ether];
+    uint256[3] memory badValues = [uint256(1), 0.0005 ether, 1 ether];
     for (uint256 i = 0; i < badValues.length; i++) {
       uint256 val = badValues[i];
       vm.deal(address(this), val);
       uint256 balBefore = address(this).balance;
       address failed;
+      uint256 retSize;
       assembly {
         failed := create(val, add(initcode, 32), mload(initcode))
+        retSize := returndatasize()
       }
       assertEq(failed, address(0), "constructor must revert with non-zero callvalue");
+      assertEq(retSize, 0, "failed constructor must return empty revert data");
       assertEq(address(this).balance, balBefore, "failed constructor must not consume value");
     }
 
@@ -629,14 +670,18 @@ abstract contract PQRegistrationTest is Test {
     }
 
     (bool ret, bytes memory data) = deployed.call{gas: request_gas}("");
-    assertEq(ret, true);
-    assertEq(uint256(bytes32(data)), registration_fee, "unexpected fee");
-    (ret,) = deployed.call{value: registration_fee - 1, gas: request_gas}(makeRequest(0));
-    assertEq(ret, false, "expected underpaid request to fail");
-    (ret,) = deployed.call{value: registration_fee + 1, gas: request_gas}(makeRequest(0));
-    assertEq(ret, false, "expected overpaid request to fail");
-    (ret,) = deployed.call{value: registration_fee, gas: request_gas}(makeRequest(0));
-    assertEq(ret, true, "expected exact-fee request to succeed");
+    assertEq(ret, false, "expected empty calldata to revert");
+    assertEq(data.length, 0, "expected empty return data on empty calldata revert");
+    for (uint256 i = 0; i < badValues.length; i++) {
+      vm.deal(address(this), badValues[i]);
+      (ret, data) = deployed.call{value: badValues[i], gas: request_gas}(makeRequest(0));
+      assertEq(ret, false, "expected non-zero value request to fail");
+      assertEq(data.length, 0, "expected empty return data on non-zero value revert");
+    }
+    (ret, data) = deployed.call{gas: request_gas}(makeRequest(0));
+    assertEq(ret, true, "expected zero-value request to succeed");
+    assertEq(data.length, 0, "expected empty return data on success");
+    assertEq(deployed.balance, 0, "expected zero balance on deployed contract");
   }
 
   // testCreate2Deployment checks that deploying ctor.hex through the EIP-7997
@@ -649,7 +694,7 @@ abstract contract PQRegistrationTest is Test {
     bytes memory initcode = readHex(string.concat("bytecode/", bytecodeDir(), "/ctor.hex"));
     bytes memory payload = bytes.concat(deploySalt(), initcode);
 
-    uint256[3] memory badValues = [uint256(1), registration_fee, 1 ether];
+    uint256[3] memory badValues = [uint256(1), 0.0005 ether, 1 ether];
     for (uint256 i = 0; i < badValues.length; i++) {
       uint256 val = badValues[i];
       vm.deal(address(this), val);
@@ -674,37 +719,38 @@ abstract contract PQRegistrationTest is Test {
     assertEq(writes.length, 0, "CREATE2 constructor must write no storage");
   }
 
-  // testFeeConstant checks that every request pays the exact same fixed fee,
+  // testZeroFeeAcrossBlocks checks that every request requires zero value,
   // regardless of request count, block progression or system calls, and that
   // slot 0 and unused slot 1 stay zero.
-  function testFeeConstant() public {
+  function testZeroFeeAcrossBlocks() public {
     uint256 count = 20;
     for (uint256 i = 0; i < count; i++) {
-      assertEq(getCurrentFee(), registration_fee, "unexpected fee");
-      checkRejected(sender(i), makeRequest(i), registration_fee - 1);
-      checkRejected(sender(i), makeRequest(i), registration_fee + 1);
-      addRequest(sender(i), makeRequest(i), registration_fee);
+      checkRejected(sender(i), "", 0, "empty calldata must revert");
+      checkRejected(sender(i), makeRequest(i), 1);
+      checkRejected(sender(i), makeRequest(i), 0.0005 ether);
+      addRequest(sender(i), makeRequest(i));
     }
 
     vm.roll(block.number + 1000);
-    assertEq(getCurrentFee(), registration_fee, "unexpected fee");
-    checkRejected(sender(count), makeRequest(count), registration_fee - 1);
-    checkRejected(sender(count), makeRequest(count), registration_fee + 1);
-    addRequest(sender(count), makeRequest(count), registration_fee);
+    checkRejected(sender(count), "", 0, "empty calldata must revert");
+    checkRejected(sender(count), makeRequest(count), 1);
+    checkRejected(sender(count), makeRequest(count), 0.0005 ether);
+    addRequest(sender(count), makeRequest(count));
     count++;
 
     assertStorage(inhibitor_slot, 0, "a request changed the inhibitor slot");
     assertStorage(unused_slot, 0, "a request changed the unused slot");
     assertStorage(queue_tail_slot, count, "unexpected tail");
-    assertEq(addr.balance, count * registration_fee, "the contract keeps the fees");
+    assertEq(addr.balance, 0, "expected zero contract balance");
 
     checkRecords(systemCall(), 0, count);
-    assertEq(getCurrentFee(), registration_fee, "unexpected fee after system call");
-    checkRejected(sender(count), makeRequest(count), registration_fee - 1);
-    checkRejected(sender(count), makeRequest(count), registration_fee + 1);
-    addRequest(sender(count), makeRequest(count), registration_fee);
+    checkRejected(sender(count), "", 0, "empty calldata must revert after system call");
+    checkRejected(sender(count), makeRequest(count), 1);
+    checkRejected(sender(count), makeRequest(count), 0.0005 ether);
+    addRequest(sender(count), makeRequest(count));
     assertStorage(inhibitor_slot, 0, "expected inhibitor slot zero");
     assertStorage(unused_slot, 0, "expected unused slot zero");
+    assertEq(addr.balance, 0, "expected zero contract balance");
   }
 
   // testFullBlockSystemCall queues more requests than one system call dequeues
@@ -714,11 +760,12 @@ abstract contract PQRegistrationTest is Test {
   function testFullBlockSystemCall() public {
     uint256 count = maxPerBlock() + 20;
     for (uint256 i = 0; i < count; i++) {
-      addRequest(sender(i), makeRequest(i), registration_fee);
+      addRequest(sender(i), makeRequest(i));
     }
     assertStorage(queue_head_slot, 0, "unexpected head");
     assertStorage(queue_tail_slot, count, "unexpected tail");
     assertStorage(unused_slot, 0, "expected unused slot zero");
+    assertEq(addr.balance, 0, "expected zero contract balance");
 
     vm.cool(addr);
     vm.prank(sysaddr);
@@ -731,25 +778,16 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(inhibitor_slot, 0, "expected inhibitor slot zero");
     assertStorage(unused_slot, 0, "expected unused slot zero");
 
-    assertEq(getCurrentFee(), registration_fee, "unexpected fee");
-    addRequest(sender(count), makeRequest(count), registration_fee);
+    checkRejected(address(this), "", 0, "empty calldata must revert");
+    addRequest(sender(count), makeRequest(count));
 
     checkRecords(systemCall(), maxPerBlock(), count + 1 - maxPerBlock());
     assertStorage(queue_head_slot, 0, "expected queue head reset");
     assertStorage(queue_tail_slot, 0, "expected queue tail reset");
     assertEq(systemCall().length, 0, "expected an empty queue");
 
-    addRequest(sender(count + 1), makeRequest(count + 1), registration_fee);
+    addRequest(sender(count + 1), makeRequest(count + 1));
     checkRecords(systemCall(), count + 1, 1);
-  }
-
-  // testFeeGetterRejectsValue verifies the empty-calldata fee getter reverts
-  // when value is attached, preventing accidentally lost funds.
-  function testFeeGetterRejectsValue() public {
-    uint256[4] memory values = [uint256(1), 2, registration_fee, 1 ether];
-    for (uint256 i = 0; i < values.length; i++) {
-      assertTrue(reverts("", values[i]), "fee getter must reject callvalue");
-    }
   }
 
   // --------------------------------------------------------------------------
@@ -758,13 +796,13 @@ abstract contract PQRegistrationTest is Test {
 
   // testSystemCallWithInput verifies that a system call with non-empty input
   // short-circuits before reading the queue, writes only the inhibitor slot,
-  // returns empty data, preserves queued items and fees without refund, and
-  // that a subsequent empty system call clears the inhibitor and dequeues the
-  // preserved items in FIFO order.
+  // returns empty data, preserves queued items, and that a subsequent empty
+  // system call clears the inhibitor and dequeues the preserved items in FIFO
+  // order.
   function testSystemCallWithInput() public {
     uint256 count = 5;
     for (uint256 i = 0; i < count; i++) {
-      addRequest(sender(i), makeRequest(i), registration_fee);
+      addRequest(sender(i), makeRequest(i));
     }
 
     vm.record();
@@ -778,10 +816,10 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(unused_slot, 0, "expected unused slot untouched");
     assertStorage(queue_head_slot, 0, "expected queue head preserved");
     assertStorage(queue_tail_slot, count, "expected queue tail preserved");
-    assertEq(addr.balance, count * registration_fee, "fees of preserved items must remain locked");
+    assertEq(addr.balance, 0, "expected zero contract balance");
 
-    assertTrue(reverts("", 0), "expected fee getter to fail");
-    checkRejected(address(this), makeRequest(count), registration_fee, "inhibited request with exact fee must fail");
+    checkRejected(address(this), "", 0, "empty calldata must revert while inhibited");
+    checkRejected(address(this), makeRequest(count), 0, "inhibited zero-value request must fail");
 
     // Repeated non-empty system call stays short-circuited and preserves queue pointers.
     vm.record();
@@ -801,9 +839,9 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(inhibitor_slot, 0, "expected inhibitor slot cleared");
     assertStorage(queue_head_slot, 0, "expected queue head reset");
     assertStorage(queue_tail_slot, 0, "expected queue tail reset");
-    assertEq(getCurrentFee(), registration_fee, "unexpected fee after re-enabling");
+    checkRejected(address(this), "", 0, "empty calldata must still revert after re-enabling");
 
-    addRequest(sender(count), makeRequest(count), registration_fee);
+    addRequest(sender(count), makeRequest(count));
     checkRecords(systemCall(), count, 1);
   }
 
@@ -822,7 +860,7 @@ abstract contract PQRegistrationTest is Test {
       req
     ];
     for (uint256 i = 0; i < inputs.length; i++) {
-      addRequest(sender(i), makeRequest(i), registration_fee);
+      addRequest(sender(i), makeRequest(i));
 
       vm.record();
       vm.prank(sysaddr);
@@ -835,13 +873,12 @@ abstract contract PQRegistrationTest is Test {
       assertStorage(unused_slot, 0, "expected unused slot untouched");
       assertStorage(queue_head_slot, 0, "expected queue head preserved");
       assertStorage(queue_tail_slot, 1, "expected queue tail preserved");
-      checkRejected(address(this), makeRequest(1), registration_fee, "inhibited request with exact fee must fail");
+      checkRejected(address(this), makeRequest(1), 0, "inhibited zero-value request must fail");
 
       assertEq(systemCall(), makeDequeueRecord(sender(i), makeRequest(i)), "preserved item must dequeue on re-enable");
       assertStorage(inhibitor_slot, 0, "expected inhibitor slot cleared");
       assertStorage(queue_head_slot, 0, "expected queue head reset");
       assertStorage(queue_tail_slot, 0, "expected queue tail reset");
-      assertEq(getCurrentFee(), registration_fee, "unexpected fee");
     }
   }
 
@@ -882,7 +919,7 @@ abstract contract PQRegistrationTest is Test {
     vm.store(addr, bytes32(queue_tail_slot), bytes32(0));
     uint256 count = maxPerBlock() + 5;
     for (uint256 i = 0; i < count; i++) {
-      addRequest(sender(i), makeRequest(i), registration_fee);
+      addRequest(sender(i), makeRequest(i));
     }
 
     // Cold disable on full queue must match cold empty disable gas and touch only slot 0.
@@ -899,7 +936,7 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(inhibitor_slot, inhibitor, "expected inhibitor set");
     assertStorage(queue_head_slot, 0, "head must stay 0");
     assertStorage(queue_tail_slot, count, "tail must stay count");
-    assertEq(addr.balance, count * registration_fee, "fees must remain locked");
+    assertEq(addr.balance, 0, "expected zero contract balance");
 
     // Empty system call re-enables and drains the first MAX_PER_BLOCK preserved items.
     checkRecords(systemCall(), 0, maxPerBlock());
@@ -908,68 +945,117 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(queue_tail_slot, count, "unexpected tail after partial resume");
 
     // Appending a new item after partial resume must place it behind the remaining 5 preserved items.
-    addRequest(sender(count), makeRequest(count), registration_fee);
+    addRequest(sender(count), makeRequest(count));
     checkRecords(systemCall(), maxPerBlock(), count + 1 - maxPerBlock());
     assertStorage(queue_head_slot, 0, "expected queue head reset");
     assertStorage(queue_tail_slot, 0, "expected queue tail reset");
   }
 
+  // testSystemCallWithValue checks that SYSTEM_ADDR dispatches before the
+  // non-system callvalue guard: a system call with non-zero value still
+  // succeeds on both the empty-calldata dequeue path and the non-empty
+  // inhibitor short-circuit path.
+  function testSystemCallWithValue() public {
+    bytes memory req = makeRequest(0);
+    addRequest(sender(0), req);
+
+    // Non-empty calldata with value short-circuits and sets INHIBITOR.
+    vm.deal(sysaddr, 1);
+    vm.record();
+    vm.prank(sysaddr);
+    (bool okDisable, bytes memory outDisable) = addr.call{value: 1, gas: system_call_gas_limit}(hex"01");
+    (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(addr);
+    assertTrue(okDisable, "system call disable with value failed");
+    assertEq(outDisable.length, 0, "short-circuit system call with value must return empty data");
+    assertOnlyInhibitorAccessed(reads, writes);
+    assertStorage(inhibitor_slot, inhibitor, "expected inhibitor set");
+    assertStorage(queue_head_slot, 0, "expected head preserved");
+    assertStorage(queue_tail_slot, 1, "expected tail preserved");
+
+    // Empty calldata with value clears INHIBITOR and dequeues preserved item.
+    vm.deal(sysaddr, 1 ether);
+    vm.prank(sysaddr);
+    (bool okDequeue, bytes memory outDequeue) = addr.call{value: 1 ether, gas: system_call_gas_limit}("");
+    assertTrue(okDequeue, "system call dequeue with value failed");
+    assertEq(outDequeue, makeDequeueRecord(sender(0), req), "unexpected dequeue record");
+    assertStorage(inhibitor_slot, 0, "expected inhibitor cleared");
+    assertStorage(queue_head_slot, 0, "expected head reset");
+    assertStorage(queue_tail_slot, 0, "expected tail reset");
+  }
+
   // testCallersNextToSystemAddress checks that the two addresses next to the
-  // system address are users like any other.
+  // system address are users like any other (empty calldata reverts rather
+  // than dequeuing, non-empty 1-byte calldata reverts rather than inhibiting,
+  // and valid zero-value requests are enqueued).
   function testCallersNextToSystemAddress() public {
     address[2] memory callers = [address(type(uint160).max), address(uint160(sysaddr) - 1)];
-    addRequest(address(this), makeRequest(0), registration_fee);
+    addRequest(address(this), makeRequest(0));
     for (uint256 i = 0; i < callers.length; i++) {
-      vm.prank(callers[i]);
-      (bool ret, bytes memory data) = addr.call{gas: request_gas}("");
-      assertEq(ret, true, "expected the fee getter to succeed");
-      assertEq(data, abi.encode(registration_fee), "expected the fee");
+      checkRejected(callers[i], "", 0, "empty calldata from non-system caller must revert");
+      checkRejected(callers[i], "", 1, "empty calldata with value from non-system caller must revert");
       assertStorage(unused_slot, 0, "expected unused slot untouched");
+      assertStorage(queue_head_slot, 0, "expected head untouched");
       assertStorage(queue_tail_slot, 1 + i, "expected the tail as it was");
 
       checkRejected(callers[i], hex"01", 0, "expected a call with one byte to fail");
       assertStorage(inhibitor_slot, 0, "expected inhibitor slot unchanged");
 
-      addRequest(callers[i], makeRequest(1 + i), registration_fee);
+      addRequest(callers[i], makeRequest(1 + i));
     }
   }
 
   // testInhibitorValues checks that only the exact INHIBITOR value (2^256 - 1)
   // disables the queue.
   function testInhibitorValues() public {
+    bytes memory req = makeRequest(0);
     vm.store(addr, bytes32(inhibitor_slot), bytes32(inhibitor));
-    assertTrue(reverts("", 0), "expected inhibitor to disable fee getter");
-    checkRejected(address(this), makeRequest(0), registration_fee, "expected inhibitor to disable requests");
+    checkRejected(address(this), "", 0, "expected empty calldata to revert when inhibited");
+    checkRejected(address(this), req, 0, "expected inhibitor to disable requests");
 
     for (uint256 bit = 0; bit < 256; bit++) {
       uint256 val = inhibitor ^ (uint256(1) << bit);
       vm.store(addr, bytes32(inhibitor_slot), bytes32(val));
-      assertEq(getCurrentFee(), registration_fee, "only exact INHIBITOR disables the queue");
+      vm.store(addr, bytes32(queue_tail_slot), bytes32(0));
+      checkRejected(address(this), "", 0, "empty calldata must still revert when queue is open");
+      addRequest(address(this), req);
     }
 
+    vm.store(addr, bytes32(queue_head_slot), bytes32(0));
+    vm.store(addr, bytes32(queue_tail_slot), bytes32(0));
     vm.store(addr, bytes32(inhibitor_slot), bytes32(inhibitor - 1));
-    addRequest(address(this), makeRequest(0), registration_fee);
+    addRequest(address(this), req);
     assertStorage(inhibitor_slot, inhibitor - 1, "a request changed slot 0");
-    assertEq(systemCall(), makeDequeueRecord(address(this), makeRequest(0)), "unexpected record");
+    assertEq(systemCall(), makeDequeueRecord(address(this), req), "unexpected record");
     assertStorage(inhibitor_slot, 0, "system call must reset slot 0 to zero");
   }
 
   // --------------------------------------------------------------------------
-  // fee and queue from any state ---------------------------------------------
+  // empty calldata and queue from any state ----------------------------------
   // --------------------------------------------------------------------------
 
-  // testFuzzFee checks the fee getter from any slot 0 and unused slot 1 state.
-  function testFuzzFee(uint256 slot0, uint256 slot1) public {
+  // testFuzzEmptyCalldata checks that empty calldata from a non-system caller
+  // always reverts with empty data from any slot 0, unused slot 1, and value.
+  function testFuzzEmptyCalldata(uint256 slot0, uint256 slot1, address from, uint256 value) public {
+    vm.assume(from != sysaddr && from != addr && from != verifier_addr);
     if (slot0 % 4 == 0) {
+      slot0 = 0;
+    } else if (slot0 % 4 == 1) {
       slot0 = inhibitor;
+    }
+    if (value % 2 == 0) {
+      value = 0;
+    } else {
+      value = bound(value, 1, 2 ether);
     }
     vm.store(addr, bytes32(inhibitor_slot), bytes32(slot0));
     vm.store(addr, bytes32(unused_slot), bytes32(slot1));
-    if (slot0 == inhibitor) {
-      assertTrue(reverts("", 0), "expected fee getter to fail");
-    } else {
-      assertEq(getCurrentFee(), registration_fee, "unexpected fee");
-    }
+
+    checkRejected(from, "", value, "empty calldata from non-system caller must revert");
+    assertStorage(inhibitor_slot, slot0, "empty calldata changed slot 0");
+    assertStorage(unused_slot, slot1, "empty calldata changed unused slot 1");
+    assertStorage(queue_head_slot, 0, "empty calldata changed queue head");
+    assertStorage(queue_tail_slot, 0, "empty calldata changed queue tail");
+    assertEq(addr.balance, 0, "empty calldata retained ETH");
   }
 
   // testFuzzAdd adds a request from any inhibitor state, unused slot 1, queue
@@ -977,6 +1063,8 @@ abstract contract PQRegistrationTest is Test {
   function testFuzzAdd(uint256 slot0, uint256 slot1, uint256 tail, address from, uint256 value, uint256 x) public {
     vm.assume(from != sysaddr && from != addr && from != verifier_addr);
     if (slot0 % 4 == 0) {
+      slot0 = 0;
+    } else if (slot0 % 4 == 1) {
       slot0 = inhibitor;
     }
     tail = bound(tail, 0, type(uint64).max);
@@ -986,14 +1074,11 @@ abstract contract PQRegistrationTest is Test {
 
     bool open = slot0 != inhibitor;
     if (value % 2 == 0) {
-      value = registration_fee;
+      value = 0;
     } else {
-      value = bound(value, 0, 2 * registration_fee + 1);
-      if (value == registration_fee) {
-        value = registration_fee + 1;
-      }
+      value = bound(value, 1, 2 ether);
     }
-    bool accepted = open && value == registration_fee;
+    bool accepted = open && value == 0;
 
     uint256[4] memory header;
     for (uint256 slot = 0; slot < queue_storage_offset; slot++) {
@@ -1007,7 +1092,7 @@ abstract contract PQRegistrationTest is Test {
       for (uint256 slot = 0; slot < queue_storage_offset; slot++) {
         assertStorage(slot, header[slot], "a rejected request changed the storage");
       }
-      assertEq(addr.balance, 0, "a rejected request paid");
+      assertEq(addr.balance, 0, "a rejected request retained ETH");
       return;
     }
     assertStorage(inhibitor_slot, header[inhibitor_slot], "a request changed the inhibitor slot");
@@ -1015,7 +1100,7 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(queue_head_slot, header[queue_head_slot], "unexpected head");
     assertStorage(queue_tail_slot, tail + 1, "unexpected tail");
     assertQueued(tail, from, req);
-    assertEq(addr.balance, value, "the contract keeps the value");
+    assertEq(addr.balance, 0, "expected zero contract balance");
   }
 
   // testQueueAroundMaximum runs the system call on queues of each length from
@@ -1138,12 +1223,12 @@ abstract contract PQRegistrationTest is Test {
   // helpers ------------------------------------------------------------------
   // --------------------------------------------------------------------------
 
-  // addRequest submits a request to the system contract, expects it to succeed
-  // and checks what it wrote.
-  function addRequest(address from, bytes memory req, uint256 value) internal {
+  // addRequest submits a zero-value request to the system contract, expects it
+  // to succeed and checks what it wrote.
+  function addRequest(address from, bytes memory req) internal {
     uint256 tail = load(queue_tail_slot);
 
-    (bool ret, bytes memory data) = send(from, req, value);
+    (bool ret, bytes memory data) = send(from, req, 0);
     assertEq(ret, true, "expected call to succeed");
     assertEq(data.length, 0, "expected no return data");
 
@@ -1368,13 +1453,6 @@ abstract contract PQRegistrationTest is Test {
     return vm.parseBytes(vm.readFile(path));
   }
 
-  function getCurrentFee() internal view returns (uint256) {
-    (bool ok, bytes memory data) = addr.staticcall{gas: request_gas}("");
-    assertTrue(ok, "expected the fee getter to succeed");
-    assertEq(data.length, 32, "expected a word");
-    return uint256(bytes32(data));
-  }
-
   function systemCall() internal returns (bytes memory) {
     vm.prank(sysaddr);
     (bool ret, bytes memory data) = addr.call{gas: system_call_gas_limit}("");
@@ -1529,7 +1607,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
       req[dataSize() + 1] = inputsBE[i][1];
 
       vm.recordLogs();
-      addRequest(sender(i), req, registration_fee);
+      addRequest(sender(i), req);
 
       // Storage slot 0 holds big-endian sweep_threshold in bits 240..255.
       uint256 slot0 = load(queue_storage_offset);
@@ -1591,7 +1669,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
         log0(add(logRecord, 32), mload(logRecord))
       }
 
-      addRequest(address(this), req, registration_fee);
+      addRequest(address(this), req);
       // Verify slot 0 packing explicitly: sweep_threshold (2B BE) ++ 0x00*10 ++ caller (20B).
       uint256 slot0 = load(queue_storage_offset);
       assertEq(uint16(slot0 >> 240), uint16(sweeps[i]), "unexpected sweep_threshold in slot 0");
@@ -1616,7 +1694,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     // Even when the mock verifier would accept, zero prefix must revert without calling it.
     mockVerifier().setMode(MockLeanXmssVerifier.Mode.Accept);
     vm.expectCall(verifier_addr, bytes(""), 0);
-    checkRejected(address(this), req, registration_fee, "registration with zero prefix must revert");
+    checkRejected(address(this), req, 0, "registration with zero prefix must revert");
   }
 
   // testRegistrationAcceptsNonZeroPrefix verifies that a single non-zero bit
@@ -1627,11 +1705,11 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
       req[pubkey_size + k] = 0;
     }
 
-    addRequest(address(this), flip(req, pubkey_size), registration_fee);
-    addRequest(address(this), flip(req, pubkey_size + 31), registration_fee);
+    addRequest(address(this), flip(req, pubkey_size));
+    addRequest(address(this), flip(req, pubkey_size + 31));
   }
 
-  // testConsolidation checks 128-byte consolidations: exact fee and inhibitor
+  // testConsolidation checks 128-byte consolidations: zero-value and inhibitor
   // checks, zero-prefix enforcement, no verifier call (even with empty or
   // rejecting verifier), self-consolidations allowed, sweep_threshold = 0x0000
   // in slot 0, 150-byte LOG0, storage write isolation, and 150-byte dequeue
@@ -1640,27 +1718,25 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     bytes memory cons = makeConsolidation(0);
     assertEq(cons.length, consolidation_size);
 
-    // Exact fee checks (underpayment and overpayment must both revert).
-    checkRejected(address(this), cons, 0, "consolidation with zero fee must revert");
-    checkRejected(address(this), cons, registration_fee - 1, "consolidation with low fee must revert");
-    checkRejected(address(this), cons, registration_fee + 1, "consolidation with +1 overpayment must revert");
-    checkRejected(address(this), cons, registration_fee + 7, "consolidation with +7 overpayment must revert");
-    checkRejected(address(this), cons, 1 ether, "consolidation with 1 ether overpayment must revert");
+    // Neither rejected nor accepted consolidations may ever invoke VERIFIER.
+    mockVerifier().setMode(MockLeanXmssVerifier.Mode.Reject);
+    vm.expectCall(verifier_addr, bytes(""), 0);
+
+    // Any non-zero value must revert.
+    checkRejected(address(this), cons, 1, "consolidation with 1 wei must revert");
+    checkRejected(address(this), cons, 0.0005 ether, "consolidation with 0.0005 ether must revert");
+    checkRejected(address(this), cons, 1 ether, "consolidation with 1 ether must revert");
 
     // Non-zero byte anywhere in pq_data[0:32] must revert.
     uint256[3] memory badOffsets = [pubkey_size, pubkey_size + 15, pubkey_size + 31];
     for (uint256 i = 0; i < badOffsets.length; i++) {
-      checkRejected(address(this), flip(cons, badOffsets[i]), registration_fee, "non-zero consolidation prefix must revert");
+      checkRejected(address(this), flip(cons, badOffsets[i]), 0, "non-zero consolidation prefix must revert");
     }
 
     // Inhibitor blocks consolidations.
     vm.store(addr, bytes32(inhibitor_slot), bytes32(inhibitor));
-    checkRejected(address(this), cons, registration_fee, "inhibited consolidation must revert");
+    checkRejected(address(this), cons, 0, "inhibited consolidation must revert");
     vm.store(addr, bytes32(inhibitor_slot), bytes32(0));
-
-    // Must succeed without calling VERIFIER, even when VERIFIER rejects.
-    mockVerifier().setMode(MockLeanXmssVerifier.Mode.Reject);
-    vm.expectCall(verifier_addr, bytes(""), 0);
 
     bytes memory record = makeLogRecord(address(this), cons);
     assertEq(record.length, 150);
@@ -1672,7 +1748,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     }
 
     vm.record();
-    addRequest(address(this), cons, registration_fee);
+    addRequest(address(this), cons);
     (, bytes32[] memory writes) = vm.accesses(addr);
     for (uint256 w = 0; w < writes.length; w++) {
       uint256 slot = uint256(writes[w]);
@@ -1681,18 +1757,18 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     assertStorage(inhibitor_slot, 0, "consolidation changed inhibitor slot");
     assertStorage(unused_slot, 0, "consolidation changed unused slot");
     assertEq(load(queue_storage_offset), uint256(uint160(address(this))), "expected zero sweep_threshold in slot 0");
-    assertEq(addr.balance, registration_fee, "contract must keep exact fee");
+    assertEq(addr.balance, 0, "expected zero contract balance");
 
     // Still succeeds when VERIFIER has no deployed code at all.
     vm.etch(verifier_addr, "");
     bytes memory cons2 = makeConsolidation(1);
-    addRequest(sender(1), cons2, registration_fee);
+    addRequest(sender(1), cons2);
 
     // Self-consolidation (target_pubkey == validator_pubkey) is accepted by the EL contract.
     bytes memory pub = slice(cons, 0, pubkey_size);
     bytes memory selfCons = bytes.concat(pub, new bytes(32), pub);
     assertEq(selfCons.length, consolidation_size);
-    addRequest(sender(2), selfCons, registration_fee);
+    addRequest(sender(2), selfCons);
 
     bytes memory out = systemCall();
     bytes memory expected = bytes.concat(
@@ -1714,7 +1790,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     // Ensure the registration has a non-zero sweep_threshold (0xffff).
     reg[dataSize()] = 0xff;
     reg[dataSize() + 1] = 0xff;
-    addRequest(sender(0), reg, registration_fee);
+    addRequest(sender(0), reg);
     assertEq(uint16(load(queue_storage_offset) >> 240), 0xffff, "expected non-zero sweep_threshold");
 
     // Drain the queue so head and tail reset to 0 while queue_storage_offset
@@ -1733,7 +1809,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
       log0(add(expectedLog, 32), mload(expectedLog))
     }
 
-    addRequest(sender(1), cons, registration_fee);
+    addRequest(sender(1), cons);
     assertEq(load(queue_storage_offset), uint256(uint160(sender(1))), "stale sweep_threshold remained in slot 0");
     assertEq(systemCall(), expectedDequeue, "unexpected reused-slot consolidation record");
   }
@@ -1745,7 +1821,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     uint256 total = maxPerBlock() + 25;
     for (uint256 i = 0; i < total; i++) {
       bytes memory req = (i % 3 == 0) ? makeConsolidation(i) : makeRequest(i);
-      addRequest(sender(i), req, registration_fee);
+      addRequest(sender(i), req);
     }
 
     vm.cool(addr);
@@ -1781,12 +1857,13 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     assertStorage(queue_tail_slot, 0, "expected queue tail reset");
   }
 
-  // testValidatorInvalidSizes checks boundary calldata lengths around both
-  // 128-byte consolidations and 2394-byte registrations.
+  // testValidatorInvalidSizes checks boundary calldata lengths around empty
+  // calldata, 128-byte consolidations, 2352-byte builder requests, and
+  // 2394-byte registrations.
   function testValidatorInvalidSizes() public {
     bytes memory cons = makeConsolidation(0);
     bytes memory reg = makeRequest(0);
-    uint256[6] memory badSizes = [uint256(127), 129, 130, 2392, 2393, 2395];
+    uint256[8] memory badSizes = [uint256(0), 127, 129, 130, 2352, 2392, 2393, 2395];
 
     for (uint256 i = 0; i < badSizes.length; i++) {
       uint256 sz = badSizes[i];
@@ -1796,8 +1873,9 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
       for (uint256 k = 0; k < copyLen; k++) {
         data[k] = src[k];
       }
-      checkRejected(address(this), data, registration_fee, "invalid validator calldata size accepted");
       checkRejected(address(this), data, 0, "invalid validator calldata size accepted with zero value");
+      checkRejected(address(this), data, 1, "invalid validator calldata size accepted with 1 wei");
+      checkRejected(address(this), data, 0.0005 ether, "invalid validator calldata size accepted with 0.0005 ether");
     }
   }
 
@@ -1816,14 +1894,13 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     // 1. Valid validator proof registers on the validator contract, then fails
     //    when reframed as a 2352-byte builder request.
     bytes memory valReq = smokeRequest();
-    addRequest(address(this), valReq, registration_fee);
+    addRequest(address(this), valReq);
 
     bytes memory valAsBuilderReq = bytes.concat(slice(valReq, 0, signed_size), slice(valReq, inputSize(), proof_size));
     assertEq(valAsBuilderReq.length, signed_size + proof_size);
     bytes memory expectedBuilderCd = expectedVerifierCalldataWithDomain(valAsBuilderReq, builder_pop_domain, signed_size);
     vm.expectCall(verifier_addr, 0, expectedBuilderCd);
-    vm.deal(address(this), registration_fee);
-    (bool ret, bytes memory retData) = builders.call{value: registration_fee, gas: request_gas}(valAsBuilderReq);
+    (bool ret, bytes memory retData) = builders.call{gas: request_gas}(valAsBuilderReq);
     assertEq(ret, false, "validator proof must be rejected by builder contract");
     assertEq(retData.length, 0, "expected no return data");
 
@@ -1831,8 +1908,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     //    when reframed as a 2394-byte validator request.
     bytes memory bldReq = bytes.concat(smokeBlsPubkey(), builderSmokeXmssPubkey(), builderSmokeSignature());
     assertEq(bldReq.length, signed_size + proof_size);
-    vm.deal(address(this), registration_fee);
-    (ret, retData) = builders.call{value: registration_fee, gas: request_gas}(bldReq);
+    (ret, retData) = builders.call{gas: request_gas}(bldReq);
     assertEq(ret, true, "expected valid builder proof to succeed");
     assertEq(retData.length, 0, "expected no return data");
 
@@ -1846,7 +1922,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     assertEq(bldAsValReq.length, inputSize() + proof_size);
     bytes memory expectedValCd = expectedVerifierCalldataWithDomain(bldAsValReq, validator_pop_domain, inputSize());
     vm.expectCall(verifier_addr, 0, expectedValCd);
-    checkRejected(address(this), bldAsValReq, registration_fee, "builder proof must be rejected by validator contract");
+    checkRejected(address(this), bldAsValReq, 0, "builder proof must be rejected by validator contract");
   }
 }
 
@@ -1904,8 +1980,41 @@ contract PQBuilderRegistrationTest is PQRegistrationTest {
     mockVerifier().setExpectedCalldataHash(keccak256(expectedCd));
     vm.expectCall(verifier_addr, 0, expectedCd);
 
-    addRequest(address(this), req, registration_fee);
+    addRequest(address(this), req);
     assertEq(systemCall(), makeDequeueRecord(address(this), req), "unexpected builder zero-prefix record");
     mockVerifier().setExpectedCalldataHash(bytes32(0));
+  }
+
+  // testBuilderRejectsConsolidationAndValidatorSizes verifies that the builder
+  // contract has no consolidation path (rejects 128-byte zero-prefix payloads)
+  // and rejects 2394-byte validator-sized registrations without calling the
+  // verifier.
+  function testBuilderRejectsConsolidationAndValidatorSizes() public {
+    bytes memory zeroCons = new bytes(consolidation_size);
+    bytes memory shapedCons = bytes.concat(
+      smokeBlsPubkey(),
+      new bytes(32),
+      smokeBlsPubkey()
+    );
+    assertEq(shapedCons.length, consolidation_size);
+
+    bytes memory validatorSized = bytes.concat(
+      smokeBlsPubkey(),
+      builderSmokeXmssPubkey(),
+      smokeExtraPqData(),
+      bytes(hex"0020"),
+      builderSmokeSignature()
+    );
+    assertEq(validatorSized.length, 2394);
+
+    mockVerifier().setMode(MockLeanXmssVerifier.Mode.Accept);
+    vm.expectCall(verifier_addr, bytes(""), 0);
+
+    checkRejected(address(this), zeroCons, 0, "builder must reject 128 zero bytes");
+    checkRejected(address(this), zeroCons, 1, "builder must reject 128 zero bytes with value");
+    checkRejected(address(this), shapedCons, 0, "builder must reject 128-byte consolidation payload");
+    checkRejected(address(this), shapedCons, 1, "builder must reject 128-byte consolidation payload with value");
+    checkRejected(address(this), validatorSized, 0, "builder must reject 2394-byte validator request");
+    checkRejected(address(this), validatorSized, 1, "builder must reject 2394-byte validator request with value");
   }
 }

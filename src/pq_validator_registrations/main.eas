@@ -19,8 +19,9 @@
 ;;;     validator BLS public key. It carries no sweep threshold (stored and
 ;;;     logged as 0x0000) and requires no proof of possession.
 ;;;
-;;; Either path requires the exact fixed FEE (msg.value == FEE), queues a
-;;; 150-byte record of
+;;; Both paths charge no fee and reject any ETH sent (msg.value == 0). Any other
+;;; calldata size (including empty calldata from a non-system caller) reverts
+;;; with empty data. An accepted request queues a 150-byte record of
 ;;;
 ;;;     source_address (20) ++ validator_pubkey (48) ++ pq_data (80) ++ sweep_threshold (2)
 ;;;
@@ -33,13 +34,14 @@
 ;;;
 ;;; The queue follows the EIP-7251 consolidation request contract, with five
 ;;; storage slots per item: sweep_threshold (big-endian) shares slot 0 with
-;;; source_address. There is no fee controller: every request pays the exact
-;;; fixed FEE, before and after the fork that starts the system call. Storage
-;;; slot 1 is unused so the queue starts at the same slot as in the other
-;;; request contracts. A system call with non-empty calldata short-circuits
-;;; before reading the queue, storing INHIBITOR in slot 0 and returning empty
-;;; data without dequeuing or updating queue pointers; a system call with empty
-;;; calldata dequeues requests and stores zero in slot 0 to enable the queue.
+;;; source_address. There is no fee, no fee controller, and no fee getter:
+;;; every non-system call must send zero value, both before and after the fork
+;;; that starts the system call. Storage slot 1 is unused so the queue starts at
+;;; the same slot as in the other request contracts. A system call with
+;;; non-empty calldata short-circuits before reading the queue, storing
+;;; INHIBITOR in slot 0 and returning empty data without dequeuing or updating
+;;; queue pointers; a system call with empty calldata dequeues requests and
+;;; stores zero in slot 0 to enable the queue.
 
 #pragma target "prague"
 
@@ -57,8 +59,6 @@
 #define QUEUE_OFFSET = 4
 
 #define INHIBITOR = (1 << 256) - 1 ; the queue is disabled, requests revert
-
-#define FEE = 500000000000000 ; 0.0005 ETH
 
 #define MAX_PER_BLOCK = 1024
 
@@ -86,6 +86,10 @@
 ;;; USER SUBROUTINE ------------------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 
+    ;; Reject any value on non-system calls to prevent lost funds.
+    callvalue              ; [callvalue]
+    jumpi @revert          ; []
+
     ;; Revert while the queue is disabled.
     push SLOT_INHIBITOR    ; [inhibitor_slot]
     sload                  ; [inhibitor]
@@ -93,35 +97,34 @@
     eq                     ; [INHIBITOR == inhibitor]
     jumpi @revert          ; []
 
-    ;; Fixed fee for every request.
-    push FEE               ; [req_fee]
-
     ;; Dispatch on calldatasize: 2394 = registration, 128 = consolidation,
-    ;; 0 = fee getter, anything else reverts.
-    calldatasize           ; [calldatasize, req_fee]
-    push REQUEST_SIZE      ; [REQUEST_SIZE, calldatasize, req_fee]
-    eq                     ; [REQUEST_SIZE == calldatasize, req_fee]
-    jumpi @handle_registration ; [req_fee]
+    ;; anything else (including empty calldata) reverts.
+    calldatasize           ; [calldatasize]
+    push REQUEST_SIZE      ; [REQUEST_SIZE, calldatasize]
+    eq                     ; [REQUEST_SIZE == calldatasize]
+    jumpi @handle_registration ; []
 
-    calldatasize           ; [calldatasize, req_fee]
-    push CONSOLIDATION_SIZE ; [CONSOLIDATION_SIZE, calldatasize, req_fee]
-    eq                     ; [CONSOLIDATION_SIZE == calldatasize, req_fee]
-    jumpi @handle_consolidation ; [req_fee]
+    calldatasize           ; [calldatasize]
+    push CONSOLIDATION_SIZE ; [CONSOLIDATION_SIZE, calldatasize]
+    xor                    ; [CONSOLIDATION_SIZE != calldatasize]
+    jumpi @revert          ; []
 
-    ;; Otherwise calldatasize must be zero (fee getter).
-    calldatasize           ; [calldatasize, req_fee]
-    jumpi @revert          ; [req_fee]
+    ;; Consolidation write path (128 bytes):
+    ;;
+    ;;  +--------+-------------+---------------+
+    ;;  | pubkey | 0x00 * 32   | target_pubkey |
+    ;;  +--------+-------------+---------------+
+    ;;      48         32              48
 
-    ;; Reject any value on the read path to prevent lost funds.
-    callvalue              ; [value, req_fee]
-    jumpi @revert          ; [req_fee]
+    ;; Require pq_data[0:32] == 0x00 * 32 (consolidation prefix). No PoP check
+    ;; is performed, and target_pubkey == validator_pubkey is not rejected here.
+    push 48                ; [48]
+    calldataload           ; [pq_data[0:32]]
+    jumpi @revert          ; []
 
-    ;; Return req_fee.
-    push 0                 ; [0, req_fee]
-    mstore                 ; []
-    push 32                ; [32]
-    push 0                 ; [0, 32]
-    return                 ; []
+    ;; Consolidations record sweep_threshold = 0x0000.
+    push 0                 ; [sweep_threshold_hi]
+    jump @enqueue          ; [sweep_threshold_hi]
 
 handle_registration:
     ;; Registration write path (2394 bytes):
@@ -130,11 +133,6 @@ handle_registration:
     ;;  | pubkey | pq_data | sweep_threshold | signature |
     ;;  +--------+---------+-----------------+-----------+
     ;;      48        80             2            2264
-
-    ;; Check that the exact fee was provided.
-    callvalue              ; [callvalue, req_fee]
-    xor                    ; [callvalue != req_fee]
-    jumpi @revert          ; []
 
     ;; 32 zero bytes at pq_data[0:32] mark a consolidation and are forbidden
     ;; on the registration path.
@@ -160,29 +158,6 @@ handle_registration:
     shr                    ; [sweep_threshold]
     push 240               ; [240, sweep_threshold]
     shl                    ; [sweep_threshold_hi]
-    jump @enqueue          ; [sweep_threshold_hi]
-
-handle_consolidation:
-    ;; Consolidation write path (128 bytes):
-    ;;
-    ;;  +--------+-------------+---------------+
-    ;;  | pubkey | 0x00 * 32   | target_pubkey |
-    ;;  +--------+-------------+---------------+
-    ;;      48         32              48
-
-    ;; Check that the exact fee was provided.
-    callvalue              ; [callvalue, req_fee]
-    xor                    ; [callvalue != req_fee]
-    jumpi @revert          ; []
-
-    ;; Require pq_data[0:32] == 0x00 * 32 (consolidation prefix). No PoP check
-    ;; is performed, and target_pubkey == validator_pubkey is not rejected here.
-    push 48                ; [48]
-    calldataload           ; [pq_data[0:32]]
-    jumpi @revert          ; []
-
-    ;; Consolidations record sweep_threshold = 0x0000.
-    push 0                 ; [sweep_threshold_hi]
 
 enqueue:                   ; [sweep_threshold_hi]
     ;; Compute the base storage slot of the new queue item.

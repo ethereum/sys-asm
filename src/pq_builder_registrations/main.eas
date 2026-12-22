@@ -3,8 +3,9 @@
 ;;;
 ;;; A caller (expected to be a builder's execution address) submits a 48-byte
 ;;; builder public key, 40 bytes of post-quantum material and a 2264-byte
-;;; leanXMSS signature. The contract requires the exact fixed FEE
-;;; (msg.value == FEE), checks the signature and queues a record of
+;;; leanXMSS signature. The contract charges no fee, rejects any ETH sent
+;;; (msg.value == 0) and any other calldata size (including empty calldata from
+;;; a non-system caller), checks the signature and queues a record of
 ;;;
 ;;;     source_address (20) ++ builder_pubkey (48) ++ pq_data (40)
 ;;;
@@ -20,11 +21,12 @@
 ;;; is neither stored nor logged.
 ;;;
 ;;; The queue and storage layout of each item are identical to the EIP-7251
-;;; consolidation request contract. The fee and the system call are those of
-;;; the validator PQ registration contract
-;;; (pq_validator_registrations/main.eas): every request pays the exact fixed
-;;; FEE, before and after the fork that starts the system call. Storage slot 1
-;;; is unused so the queue starts at the same slot as in the other request
+;;; consolidation request contract. The zero-fee policy and the system call are
+;;; those of the validator PQ registration contract
+;;; (pq_validator_registrations/main.eas): there is no fee, no fee controller,
+;;; and no fee getter, and every non-system call must send zero value, both
+;;; before and after the fork that starts the system call. Storage slot 1 is
+;;; unused so the queue starts at the same slot as in the other request
 ;;; contracts. A system call with non-empty calldata short-circuits before
 ;;; reading the queue, storing INHIBITOR in slot 0 and returning empty data
 ;;; without dequeuing or updating queue pointers; a system call with empty
@@ -46,8 +48,6 @@
 #define QUEUE_OFFSET = 4
 
 #define INHIBITOR = (1 << 256) - 1 ; the queue is disabled, requests revert
-
-#define FEE = 500000000000000 ; 0.0005 ETH
 
 #define MAX_PER_BLOCK = 1024
 
@@ -74,6 +74,10 @@
 ;;; USER SUBROUTINE ------------------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 
+    ;; Reject any value on non-system calls to prevent lost funds.
+    callvalue              ; [callvalue]
+    jumpi @revert          ; []
+
     ;; Revert while the queue is disabled.
     push SLOT_INHIBITOR    ; [inhibitor_slot]
     sload                  ; [inhibitor]
@@ -81,42 +85,19 @@
     eq                     ; [INHIBITOR == inhibitor]
     jumpi @revert          ; []
 
-    ;; Fixed fee for every request.
-    push FEE               ; [req_fee]
+    ;; Require calldatasize == REQUEST_SIZE (2352 bytes); anything else
+    ;; (including empty calldata) reverts.
+    calldatasize           ; [calldatasize]
+    push REQUEST_SIZE      ; [REQUEST_SIZE, calldatasize]
+    xor                    ; [REQUEST_SIZE != calldatasize]
+    jumpi @revert          ; []
 
-    ;; If calldatasize matches the expected request size, add the request.
-    calldatasize           ; [calldatasize, req_fee]
-    push REQUEST_SIZE      ; [REQUEST_SIZE, calldatasize, req_fee]
-    eq                     ; [REQUEST_SIZE == calldatasize, req_fee]
-    jumpi @handle_input    ; [req_fee]
-
-    ;; Otherwise calldatasize must be zero (fee getter).
-    calldatasize           ; [calldatasize, req_fee]
-    jumpi @revert          ; [req_fee]
-
-    ;; Reject any value on the read path to prevent lost funds.
-    callvalue              ; [value, req_fee]
-    jumpi @revert          ; [req_fee]
-
-    ;; Return req_fee.
-    push 0                 ; [0, req_fee]
-    mstore                 ; []
-    push 32                ; [32]
-    push 0                 ; [0, 32]
-    return                 ; []
-
-handle_input:
     ;; Write path. Request layout:
     ;;
     ;;  +--------+---------+-----------+
     ;;  | pubkey | pq_data | signature |
     ;;  +--------+---------+-----------+
     ;;      48        40        2264
-
-    ;; Check that the exact fee was provided.
-    callvalue              ; [callvalue, req_fee]
-    xor                    ; [callvalue != req_fee]
-    jumpi @revert          ; []
 
     ;; Check the proof of possession before anything is written. It is a
     ;; leanXMSS signature at any leaf, by the key in pq_data. The message it
@@ -127,8 +108,8 @@ handle_input:
     %VerifyProofOfPossession(BUILDER_POP_DOMAIN, INPUT_SIZE) ; [err]
     jumpi @revert          ; []
 
-    ;; The request pays the fee and its proof is valid. Compute the base
-    ;; storage slot of the new queue item.
+    ;; The request proof is valid. Compute the base storage slot of the new
+    ;; queue item.
     push QUEUE_TAIL        ; [tail_idx_slot]
     sload                  ; [tail_idx]
     dup1                   ; [tail_idx, tail_idx]

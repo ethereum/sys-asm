@@ -82,7 +82,7 @@ make_genesis() {
     }
   },
   "alloc": {
-    "$sender": { "balance": "0xde0b6b3a7640000" },
+    "$sender": { "balance": "0x0" },
     "$verifier": { "balance": "0x0", "code": "$verifier_code" }
   },
   "difficulty": "0x0",
@@ -91,8 +91,8 @@ make_genesis() {
 EOF
 }
 
-# run sends a request to a contract with the fixed registration fee (0.0005 ETH)
-# against a mock verifier expecting `expected_m0`.
+# run sends a zero-value request to a contract against a mock verifier
+# expecting `expected_m0`.
 run() {
   local role=$1 expected_m0=$2
   make_genesis "$expected_m0"
@@ -104,7 +104,7 @@ run() {
 
   "$EVM" run --prestate "$tmp/genesis.json" \
     --codefile "bytecode/pq_${role}_registrations/main.hex" \
-    --inputfile "$tmp/request.hex" --value 500000000000000 --sender "$sender" \
+    --inputfile "$tmp/request.hex" --sender "$sender" \
     --gas 10000000 --dump > "$tmp/out" 2> "$tmp/log" || true
   grep "error:" "$tmp/out" > "$tmp/error" || true
   grep -v "error:" "$tmp/out" > "$tmp/dump.json" || true
