@@ -1,0 +1,447 @@
+;;; PQ validator key registry.
+;;;
+;;; Canonical Solidity ABI only. Offsets below are decimal byte offsets from
+;;; the start of calldata, and ranges are half-open. The selector is [0, 4).
+;;;
+;;; getValue(bytes) -> bytes, 132 calldata bytes:
+;;;   4: offset 32; 36: length 40; [68, 108): key; [108, 132): zeros.
+;;;   Return: offset 32, length 40, then value padded to a 32-byte boundary.
+;;; setValue(bytes,bytes), 260 calldata bytes:
+;;;   4: key offset 64; 36: value offset 160; 68 and 164: lengths 40.
+;;;   [100, 140): key; [196, 236): value; both have 24 zero padding bytes.
+;;; setAuthority(address,bool), 68 calldata bytes:
+;;;   4: zero-extended 20-byte address; 36: Boolean word (0 or 1).
+;;;
+;;; Calls must carry zero ETH. Invalid operations, data, permissions and
+;;; entry-slot conflicts revert with empty data. Writes in a static frame
+;;; halt if they reach SSTORE. Successful mutations return no data.
+;;;
+;;; Entry bases clear the low two bits of keccak256(ENTRY_DOMAIN || key).
+;;; The first three words of each group hold key[40] || value[40] ||
+;;; zeros[16]. Value zero means unused.
+;;; Value one means occupied. All other values are stored verbatim.
+;;; Authority slots set the low two bits of the authority hash. They hold
+;;; the raw address when enabled and zero otherwise.
+;;; Writer calls assume a nonzero caller.
+;;; Inline notes show the stack after each step, top first. On a write,
+;;; braces show live memory, omitting regions no longer needed. A bare
+;;; region name means its bytes are live. Macro notes are local.
+;;; 'hash' is the key hash input at [0x00, 0x48); 'pad' is record padding.
+#pragma target "shanghai" ; EVM target.
+
+;;; EVM and ABI widths.
+#define BITS_PER_BYTE = 8 ; Width of one byte.
+#define WORD_BYTES = 32 ; Width of an EVM storage or ABI word.
+#define SELECTOR_BYTES = 4 ; Width of an ABI function selector.
+#define ADDRESS_BYTES = 20 ; Width of an Ethereum address.
+#define ADDRESS_BITS = ADDRESS_BYTES * BITS_PER_BYTE ; Address bits.
+#define BOOL_BITS = 1   ; Bits permitted in a canonical ABI Boolean.
+#define ZERO = 0        ; Zero data, padding, or empty revert operand.
+#define NEXT_SLOT = 1   ; Increment between consecutive storage slots.
+#define SLOT_TAG_MASK = 3 ; Low bits select a word in each group.
+#define SELECTOR_SHIFT = (WORD_BYTES - SELECTOR_BYTES) * BITS_PER_BYTE
+;;; SELECTOR_SHIFT drops the low bytes below the four-byte selector.
+#define ADDRESS_SHIFT = WORD_BYTES*BITS_PER_BYTE - ADDRESS_BITS
+;;; ADDRESS_SHIFT moves a right-aligned address to the start of a word.
+
+;;; Registry field widths, selectors, and authorities.
+#define KEY_BYTES = 40  ; Full registry public key width.
+#define VALUE_BYTES = 40 ; Full registry value width.
+#define PADDED_BYTES = 2 * WORD_BYTES ; Padded width of either 40-byte field.
+#define DYNAMIC_BYTES = WORD_BYTES + PADDED_BYTES ; Length and padded data.
+#define TAIL_SHIFT = (PADDED_BYTES - KEY_BYTES) * BITS_PER_BYTE
+;;; TAIL_SHIFT drops everything after the eight-byte key or value tail.
+#define GET_SELECTOR = .selector("getValue(bytes)") ; Read selector.
+#define SET_SELECTOR = .selector("setValue(bytes,bytes)") ; Write selector.
+#define AUTH_SELECTOR = .selector("setAuthority(address,bool)") ; Admin.
+#define SYSTEM = 0xfffffffffffffffffffffffffffffffffffffffe ; System caller.
+#define ENTRY_DOMAIN = .keccak256("PQ validator registry entry") ; Entry salt.
+#define AUTHORITY_DOMAIN = .keccak256("PQ validator registry authority") ; Salt
+
+;;; Calldata byte offsets include the selector. Offset words do not.
+#define SELECTOR_AT = 0 ; Start of the selector.
+#define ARG0_AT = SELECTOR_BYTES ; First ABI head word.
+#define ARG1_AT = ARG0_AT + WORD_BYTES ; Second ABI head word.
+#define GET_KEY_OFFSET = WORD_BYTES ; Read key tail relative to ABI head.
+#define GET_KEY_LEN_AT = ARG0_AT + GET_KEY_OFFSET ; Read key length word.
+#define GET_KEY_AT = GET_KEY_LEN_AT + WORD_BYTES ; Read key data.
+#define GET_PAD_AT = GET_KEY_AT + KEY_BYTES ; Read key padding.
+#define GET_CALL_BYTES = GET_KEY_AT + PADDED_BYTES ; Exact read call size.
+#define SET_KEY_OFFSET = 2 * WORD_BYTES ; Write key tail relative to head.
+#define SET_VAL_OFFSET = SET_KEY_OFFSET + DYNAMIC_BYTES ; Write value tail.
+#define SET_KEY_LEN_AT = ARG0_AT + SET_KEY_OFFSET ; Write key length word.
+#define SET_VAL_LEN_AT = ARG0_AT + SET_VAL_OFFSET ; Write value length word.
+#define SET_KEY_AT = SET_KEY_LEN_AT + WORD_BYTES ; Write key data.
+#define SET_VAL_AT = SET_VAL_LEN_AT + WORD_BYTES ; Write value data.
+#define SET_KEY_PAD_AT = SET_KEY_AT + KEY_BYTES ; Write key padding.
+#define KEY_PAD_SHIFT = (KEY_BYTES - WORD_BYTES) * BITS_PER_BYTE
+;;; KEY_PAD_SHIFT drops the first eight bytes of the next length word.
+#define SET_VAL_PAD_AT = SET_VAL_AT + VALUE_BYTES ; Write value padding.
+#define SET_CALL_BYTES = SET_VAL_AT + PADDED_BYTES ; Exact write call size.
+#define AUTH_CALL_BYTES = ARG1_AT + WORD_BYTES ; Address and Boolean call.
+
+;;; Scratch memory, byte ranges are half-open:
+;;;   [0x00, 0x48): domain || key/address during slot derivation.
+;;;   [0x68, 0xe8): ABI return buffer. Its header reuses dead key bytes.
+;;;   [0x80, 0xe0): record words; the value starts at 0xa8.
+;;;   [0xe0, 0xf0): spill from unaligned value and return-padding stores.
+;;;   [0x100, 0x140): base slot and current calldata key offset.
+#define RECORD = 0x80   ; Start of the three-word record buffer.
+#define VALUE = RECORD + KEY_BYTES ; Value inside the record.
+#define RECORD_WORD1 = RECORD + WORD_BYTES ; Second record word.
+#define RECORD_WORD2 = RECORD_WORD1 + WORD_BYTES ; Third record word.
+#define HASH_INPUT = 0  ; Start of the hash preimage.
+#define HASH_DATA = HASH_INPUT + WORD_BYTES ; Key or address after domain.
+#define HASH_KEY_TAIL = HASH_DATA + WORD_BYTES ; Last eight key bytes.
+#define ENTRY_HASH_BYTES = WORD_BYTES + KEY_BYTES ; Domain and full key.
+#define AUTH_HASH_BYTES = WORD_BYTES + ADDRESS_BYTES ; Domain and address.
+#define RETURN_AT = VALUE - 2*WORD_BYTES ; ABI return offset word.
+#define RETURN_LEN_AT = VALUE - WORD_BYTES ; ABI return length word.
+#define RETURN_PAD_AT = VALUE + VALUE_BYTES ; ABI return padding.
+#define RETURN_BYTES = WORD_BYTES + DYNAMIC_BYTES ; Exact ABI return size.
+#define SLOT = 0x100    ; Saved base storage slot.
+#define KEY_PTR = 0x120 ; Saved calldata cursor for the key.
+#define READ_RECORD = 0 ; Internal read operation tag.
+#define UPDATE_RECORD = 1 ; Internal write operation tag.
+
+;;; ABI mismatches are accumulated and checked once per handler.
+;;; [] {}
+#define %size_bad(size) { ; Seed the mismatch word.
+    calldatasize        ; [actual]
+    push $size          ; [expected, actual]
+    xor                 ; [bad]
+}
+
+;;; [bad] {}
+#define %word_bad_or(offset, expected) { ; Accumulate a word mismatch.
+    push $offset        ; [off, bad]
+    calldataload        ; [actual, bad]
+    push $expected      ; [expected, actual, bad]
+    xor                 ; [diff, bad]
+    or                  ; [bad]
+}
+
+;;; [address] -> [slot]. Hash the domain and the 20-byte address.
+;;; [addr] {}
+#define %derive_authority_slot { ; Derive the address's storage slot.
+    push ADDRESS_SHIFT  ; [shift, addr]
+    shl                 ; [addr_left]
+    push HASH_DATA      ; [off, addr_left]
+    mstore              ; [] {0x20=addr_left}
+    push AUTHORITY_DOMAIN ; [domain]
+    push HASH_INPUT     ; [off, domain]
+    mstore              ; [] {0x00=domain,0x20=addr_left}
+    push AUTH_HASH_BYTES ; [len]
+    push HASH_INPUT     ; [off, len]
+    keccak256           ; [hash]
+    push SLOT_TAG_MASK  ; [mask, hash]
+    or                  ; [slot] Authority uses the fourth word.
+}
+
+;;; [...] -> [nonzero, ...]. OR the first 32 value bytes with the last
+;;; eight, excluding the trailing bytes of the unaligned memory load.
+;;; [] {VALUE=value[40]}
+#define %value_nonzero { ; Test the full 40-byte value.
+    push VALUE          ; [off]
+    mload               ; [head]
+    push VALUE + WORD_BYTES ; [off, head]
+    mload               ; [tail_word, head]
+    push TAIL_SHIFT     ; [shift, tail_word, head]
+    shr                 ; [tail, head]
+    or                  ; [bits]
+}
+
+;;; ABI dispatcher. The read and value-write handlers drop the selector.
+;;; [] {}
+    callvalue           ; [eth]
+    jumpi @revert_empty ; []
+
+    ;; The selector occupies the high four bytes of the first word.
+    push SELECTOR_AT    ; [off]
+    calldataload        ; [head]
+    push SELECTOR_SHIFT ; [shift, head]
+    shr                 ; [sel]
+
+    ;; Match the selector against the three supported calls.
+    dup1                ; [sel, sel]
+    push GET_SELECTOR   ; [target, sel, sel]
+    eq                  ; [eq, sel]
+    jumpi @get_value    ; [sel]
+    dup1                ; [sel, sel]
+    push SET_SELECTOR   ; [target, sel, sel]
+    eq                  ; [eq, sel]
+    jumpi @set_value    ; [sel]
+    push AUTH_SELECTOR  ; [target, sel]
+    eq                  ; [eq]
+    jumpi @set_authority ; []
+    jump @revert_empty  ; []
+
+;;; getValue(bytes) -> bytes.
+;;; Validate a 40-byte key and return its current 40-byte value.
+;;; An unused key returns zero. This call is public and read-only.
+;;; [sel] {}
+get_value:
+    pop                 ; []
+
+    ;; Validate the one-key ABI before lookup.
+    %size_bad(GET_CALL_BYTES) ; [bad]
+    %word_bad_or(ARG0_AT, GET_KEY_OFFSET) ; [bad]
+    %word_bad_or(GET_KEY_LEN_AT, KEY_BYTES) ; [bad]
+    %word_bad_or(GET_PAD_AT, ZERO) ; [bad] Through calldata end.
+    jumpi @revert_empty ; []
+
+    ;; Pass the validated key offset to the shared lookup.
+    push GET_KEY_AT     ; [key]
+    push KEY_PTR        ; [dst, key]
+    mstore              ; [] {KEY_PTR=68}
+    push READ_RECORD    ; [op]
+    jump @load_key_record ; [op]
+
+;;; setValue(bytes,bytes).
+;;; An authorized writer can replace the 40-byte value for a 40-byte key.
+;;; A zero value clears the record. A conflicting stored key reverts.
+;;; [sel] {}
+set_value:
+    pop                 ; []
+
+    ;; Compare the caller with the address stored in its slot.
+    caller              ; [addr]
+    dup1                ; [addr, addr]
+    %derive_authority_slot ; [slot, addr] {0x00=domain,0x20=addr_left}
+    sload               ; [stored, addr]
+    xor                 ; [bad]
+    jumpi @revert_empty ; []
+
+    ;; Validate the two-argument ABI layout.
+    %size_bad(SET_CALL_BYTES) ; [bad]
+    %word_bad_or(ARG0_AT, SET_KEY_OFFSET) ; [bad]
+    %word_bad_or(ARG1_AT, SET_VAL_OFFSET) ; [bad]
+    %word_bad_or(SET_KEY_LEN_AT, KEY_BYTES) ; [bad]
+    %word_bad_or(SET_VAL_LEN_AT, VALUE_BYTES) ; [bad]
+
+    ;; Check only the 24 padding bytes before the value length.
+    push SET_KEY_PAD_AT ; [off, bad]
+    calldataload        ; [word, bad]
+    push KEY_PAD_SHIFT  ; [shift, word, bad]
+    shr                 ; [padding, bad]
+    or                  ; [bad]
+    %word_bad_or(SET_VAL_PAD_AT, ZERO) ; [bad] Through calldata end.
+    jumpi @revert_empty ; []
+
+    ;; Pass the key offset and write tag to the shared lookup.
+    push SET_KEY_AT     ; [key]
+    push KEY_PTR        ; [dst, key]
+    mstore              ; [] {KEY_PTR=100}
+    push UPDATE_RECORD  ; [op]
+
+;;; Shared lookup for the read and write handlers.
+;;; Derive the base slot, load all three words, and compare the full key
+;;; if the stored value is nonzero. Keep the read or update tag on stack.
+;;; [op] {KEY_PTR=key_offset}
+load_key_record:
+    ;; Build the hash input from the domain and all 40 key bytes.
+    push ENTRY_DOMAIN   ; [dom, op]
+    push HASH_INPUT     ; [off, dom, op]
+    mstore              ; [op] {0x00=dom,KEY_PTR}
+    push KEY_BYTES      ; [len, op]
+    push KEY_PTR        ; [ptr, len, op]
+    mload               ; [key, len, op]
+    push HASH_DATA      ; [dst, key, len, op]
+    calldatacopy        ; [op] {0x00=dom,0x20=key[40],KEY_PTR}
+
+    ;; Keep the base slot for a subsequent write.
+    push ENTRY_HASH_BYTES ; [len, op]
+    push HASH_INPUT     ; [off, len, op]
+    keccak256           ; [hash, op]
+    push SLOT_TAG_MASK  ; [mask, hash, op]
+    not                 ; [base_mask, hash, op]
+    and                 ; [slot, op] Align to a four-word base.
+    dup1                ; [slot, slot, op]
+    push SLOT           ; [ptr, slot, slot, op]
+    mstore              ; [slot, op] {hash,KEY_PTR,SLOT=slot}
+
+    ;; Read the three consecutive storage words into memory.
+    dup1                ; [slot, slot, op]
+    sload               ; [word0, slot, op]
+    push RECORD         ; [offset, word0, slot, op]
+    mstore              ; [slot, op] {hash,KEY_PTR,SLOT,RECORD[0:32]}
+
+    push NEXT_SLOT      ; [one, slot, op]
+    add                 ; [slot1, op]
+    dup1                ; [slot1, slot1, op]
+    sload               ; [word1, slot1, op]
+    push RECORD_WORD1   ; [off, word1, slot1, op]
+    mstore              ; [slot1, op] {hash,KEY_PTR,SLOT,RECORD[0:64]}
+
+    push NEXT_SLOT      ; [one, slot1, op]
+    add                 ; [slot2, op]
+    sload               ; [word2, op]
+    push RECORD_WORD2   ; [off, word2, op]
+    mstore              ; [op] {hash,KEY_PTR,SLOT,RECORD}
+
+    ;; An unused record has no stored key to compare.
+    %value_nonzero      ; [bits, op]
+    iszero              ; [unused, op]
+    jumpi @record_ready ; [op]
+
+    ;; Compare 32 + 8 bytes. Reuse the requested key in the hash input.
+    push HASH_DATA      ; [off, op]
+    mload               ; [key0, op]
+    push RECORD         ; [off, key0, op]
+    mload               ; [stored0, key0, op]
+    xor                 ; [diff0, op]
+
+    ;; Compare the last eight key bytes and combine both mismatches.
+    push HASH_KEY_TAIL  ; [off, diff0, op]
+    mload               ; [key1w, diff0, op]
+    push TAIL_SHIFT     ; [shift, key1w, diff0, op]
+    shr                 ; [key1, diff0, op]
+    push RECORD_WORD1   ; [off, key1, diff0, op]
+    mload               ; [stored1w, key1, diff0, op]
+    push TAIL_SHIFT     ; [shift, stored1w, key1, diff0, op]
+    shr                 ; [stored1, key1, diff0, op]
+    xor                 ; [diff1, diff0, op]
+    or                  ; [bad, op]
+    jumpi @revert_with_item ; [op]
+
+;;; Dispatch after a successful lookup.
+;;; A read returns the loaded value in place. An update prepares new words.
+;;; [op] {KEY_PTR=key_offset,SLOT=slot,RECORD=entry}
+record_ready:
+    jumpi @prepare_value ; [] A write carries a nonzero operation tag.
+
+    ;; Read path: return the value already loaded at VALUE.
+    push WORD_BYTES     ; [val_off]
+    push RETURN_AT      ; [dst, val_off]
+    mstore              ; [] {0x68=32,VALUE}
+    push VALUE_BYTES    ; [len]
+    push RETURN_LEN_AT  ; [dst, len]
+    mstore              ; [] {0x68=32,0x88=40,VALUE}
+
+    ;; Zero the ABI padding without moving the 40-byte value.
+    push ZERO           ; [zero]
+    push RETURN_PAD_AT  ; [dst, zero]
+    mstore              ; [] {0x68=32,0x88=40,VALUE,0xd0=0}
+
+    ;; Return the header, 40-byte value, and ABI padding in place.
+    push RETURN_BYTES   ; [size]
+    push RETURN_AT      ; [src, size]
+    return              ; []
+
+;;; Prepare the replacement record in memory.
+;;; Copy the new value and restore zero storage padding. Copy the key
+;;; for a nonzero value, or prepare a fully zeroed record to clear it.
+;;; [] {KEY_PTR=key_offset,SLOT=slot}
+prepare_value:
+    ;; Zero the record's storage padding before copying the new value.
+    push ZERO           ; [zero]
+    push RECORD_WORD2   ; [off, zero]
+    mstore              ; [] {KEY_PTR,SLOT,RECORD+64=0}
+    push VALUE_BYTES    ; [len]
+    push SET_VAL_AT     ; [src, len]
+    push VALUE          ; [dst, src, len]
+    calldatacopy        ; [] {KEY_PTR,SLOT,VALUE=value[40],pad=0}
+
+    ;; A zero value clears the entire record.
+    %value_nonzero      ; [bits]
+    iszero              ; [empty]
+    jumpi @prepare_clear ; []
+
+    ;; Copy the 40-byte key without touching the value.
+    push KEY_BYTES      ; [len]
+    push KEY_PTR        ; [ptr, len]
+    mload               ; [key, len]
+    push RECORD         ; [dst, key, len]
+    calldatacopy        ; [] {SLOT,RECORD=key||value||pad}
+    jump @write_record  ; []
+
+;;; Clear the key bytes for a zero-value update.
+;;; The value is already zero. Continue to the shared storage write.
+;;; [] {SLOT=slot,VALUE=0,pad=0}
+prepare_clear:
+    push ZERO           ; [zero]
+    push RECORD         ; [off, zero]
+    mstore              ; [] {SLOT,RECORD[0:32]=0,VALUE,pad=0}
+    push ZERO           ; [zero]
+    push RECORD_WORD1   ; [off, zero]
+    mstore              ; [] {SLOT,RECORD=0}
+
+;;; Commit the prepared record to the base slot and the next two slots.
+;;; Return no data after the three writes.
+;;; [] {SLOT=slot,RECORD=key||value||pad}
+write_record:
+    ;; Write the three consecutive storage words.
+    push SLOT           ; [ptr]
+    mload               ; [slot]
+    push RECORD         ; [off, slot]
+    mload               ; [word0, slot]
+    dup2                ; [slot, word0, slot]
+    sstore              ; [slot]
+
+    push NEXT_SLOT      ; [one, slot]
+    add                 ; [slot1]
+    push RECORD_WORD1   ; [off, slot1]
+    mload               ; [word1, slot1]
+    dup2                ; [slot1, word1, slot1]
+    sstore              ; [slot1]
+
+    push NEXT_SLOT      ; [one, slot1]
+    add                 ; [slot2]
+    push RECORD_WORD2   ; [off, slot2]
+    mload               ; [word2, slot2]
+    swap1               ; [slot2, word2]
+    sstore              ; []
+
+    stop                ; []
+
+;;; setAuthority(address,bool).
+;;; Only the system caller can grant or revoke write access. Granting
+;;; stores the raw address in its derived slot. Revoking stores zero.
+;;; [] {}
+set_authority:
+    ;; Restrict authority management to the system caller.
+    caller              ; [caller]
+    push SYSTEM         ; [system, caller]
+    xor                 ; [bad]
+    jumpi @revert_empty ; []
+
+    ;; Decode both words once and retain them for the storage write.
+    push ARG0_AT        ; [off]
+    calldataload        ; [addr]
+    push ARG1_AT        ; [off, addr]
+    calldataload        ; [flag, addr]
+
+    ;; Check the total size and the address word's upper 96 bits.
+    %size_bad(AUTH_CALL_BYTES) ; [bad, flag, addr]
+    dup3                ; [addr, bad, flag, addr]
+    push ADDRESS_BITS   ; [shift, addr, bad, flag, addr]
+    shr                 ; [high, bad, flag, addr]
+    or                  ; [bad, flag, addr]
+
+    ;; A Boolean is canonical only if all bits above bit zero are clear.
+    dup2                ; [flag, bad, flag, addr]
+    push BOOL_BITS      ; [shift, flag, bad, flag, addr]
+    shr                 ; [high, bad, flag, addr]
+    or                  ; [bad, flag, addr]
+    jumpi @revert_with_two_items ; [flag, addr]
+
+    ;; Flag 1 stores the address. Flag 0 clears the slot.
+    dup2                ; [addr, flag, addr]
+    mul                 ; [value, addr]
+    swap1               ; [addr, value]
+    %derive_authority_slot ; [slot, value] {0x00=domain,0x20=addr_left}
+    sstore              ; []
+    stop                ; []
+
+;;; Normalize the stack before the shared empty-data revert.
+;;; [flag, addr] {}
+revert_with_two_items:  ; Two stack items remain.
+    pop                 ; [addr]
+;;; [item] {}
+revert_with_item:       ; One stack item remains.
+    pop                 ; []
+;;; [] {}
+revert_empty:           ; Revert with empty data.
+    push ZERO           ; [size]
+    push ZERO           ; [off, size]
+    revert              ; []

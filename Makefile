@@ -51,6 +51,11 @@ build: $(GEAS)
 	$(GEAS) -a -no-nl -o bytecode/pq_builder_registrations/main.hex src/pq_builder_registrations/main.eas
 	$(GEAS) -a -no-nl -o bytecode/pq_builder_registrations/ctor.hex src/pq_builder_registrations/ctor.eas
 
+	# Draft PQ key registry
+	mkdir -p bytecode/pq_registry
+	$(GEAS) -a -no-nl -o bytecode/pq_registry/main.hex src/pq_registry/main.eas
+	$(GEAS) -a -no-nl -o bytecode/pq_registry/ctor.hex src/pq_registry/ctor.eas
+
 	# test helpers
 	mkdir -p bytecode/fake_expo_test
 	$(GEAS) -a -no-nl -o bytecode/fake_expo_test/main.hex src/common/fake_expo_test.eas
