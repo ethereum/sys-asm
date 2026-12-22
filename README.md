@@ -62,7 +62,8 @@ The [registry runtime](src/pq_registry/main.eas) exposes `getValue(bytes)`,
 Solidity ABI calls. Keys and values are 40 bytes each. Reads are public.
 Authorized writers can replace a value or clear it by writing zero.
 The system caller manages write access and is authorized by the
-[constructor](src/pq_registry/ctor.eas).
+[constructor](src/pq_registry/ctor.eas). Entries use three words from a
+four-word-aligned base. Authority slots use the fourth position.
 
 This is a draft with no assigned deployment address. Run
 `make build && forge test --match-contract PQRegistryTest` to test it.

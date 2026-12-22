@@ -36,12 +36,19 @@ contract PQRegistryTest is Test {
     }
 
     function entrySlot(bytes memory key) internal pure returns (uint256) {
-        return uint256(keccak256(abi.encodePacked(keccak256("PQ validator registry entry"), key)));
+        return uint256(keccak256(abi.encodePacked(keccak256("PQ validator registry entry"), key))) & ~uint256(3);
+    }
+
+    function authoritySlot(address writer) internal pure returns (uint256) {
+        return uint256(keccak256(abi.encodePacked(keccak256("PQ validator registry authority"), writer))) | 3;
     }
 
     function testConstructorInstallsRuntimeAndSystemWriter() public {
         assertEq(address(registry).code, vm.parseBytes(vm.readFile("bytecode/pq_registry/main.hex")));
         assertEq(registry.getValue(KEY), new bytes(40));
+        uint256 slot = authoritySlot(SYSTEM);
+        assertEq(slot % 4, 3);
+        assertEq(vm.load(address(registry), bytes32(slot)), bytes32(uint256(uint160(SYSTEM))));
 
         vm.prank(SYSTEM);
         registry.setValue(KEY, PENDING);
@@ -58,6 +65,9 @@ contract PQRegistryTest is Test {
         registry.setValue(KEY, PENDING);
         assertEq(registry.getValue(KEY), PENDING);
         assertEq(registry.getValue(OTHER_KEY), new bytes(40));
+        uint256 slot = entrySlot(KEY);
+        assertEq(slot % 4, 0);
+        assertEq(vm.load(address(registry), bytes32(slot)), bytes32(KEY));
 
         bytes memory occupied = abi.encodePacked(bytes32(0), bytes8(uint64(1)));
         registry.setValue(KEY, occupied);
@@ -65,7 +75,6 @@ contract PQRegistryTest is Test {
 
         registry.setValue(KEY, new bytes(40));
         assertEq(registry.getValue(KEY), new bytes(40));
-        uint256 slot = entrySlot(KEY);
         for (uint256 i = 0; i < 3; i++) {
             assertEq(vm.load(address(registry), bytes32(slot + i)), bytes32(0));
         }

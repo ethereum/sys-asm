@@ -16,10 +16,12 @@
 ;;; entry-slot conflicts revert with empty data. Writes in a static frame
 ;;; halt if they reach SSTORE. Successful mutations return no data.
 ;;;
-;;; Entry slots start at keccak256(ENTRY_DOMAIN || key). Three consecutive
-;;; words hold key[40] || value[40] || zeros[16]. Value zero means unused.
+;;; Entry bases clear the low two bits of keccak256(ENTRY_DOMAIN || key).
+;;; The first three words of each group hold key[40] || value[40] ||
+;;; zeros[16]. Value zero means unused.
 ;;; Value one means occupied. All other values are stored verbatim.
-;;; Authority slots hold the raw address when enabled and zero otherwise.
+;;; Authority slots set the low two bits of the authority hash. They hold
+;;; the raw address when enabled and zero otherwise.
 ;;; Writer calls assume a nonzero caller.
 ;;; Inline notes show the stack after each step, top first. On a write,
 ;;; braces show live memory, omitting regions no longer needed. A bare
@@ -36,6 +38,7 @@
 #define BOOL_BITS = 1   ; Bits permitted in a canonical ABI Boolean.
 #define ZERO = 0        ; Zero data, padding, or empty revert operand.
 #define NEXT_SLOT = 1   ; Increment between consecutive storage slots.
+#define SLOT_TAG_MASK = 3 ; Low bits select a word in each group.
 #define SELECTOR_SHIFT = (WORD_BYTES - SELECTOR_BYTES) * BITS_PER_BYTE
 ;;; SELECTOR_SHIFT drops the low bytes below the four-byte selector.
 #define ADDRESS_SHIFT = WORD_BYTES*BITS_PER_BYTE - ADDRESS_BITS
@@ -130,7 +133,9 @@
     mstore              ; [] {0x00=domain,0x20=addr_left}
     push AUTH_HASH_BYTES ; [len]
     push HASH_INPUT     ; [off, len]
-    keccak256           ; [slot]
+    keccak256           ; [hash]
+    push SLOT_TAG_MASK  ; [mask, hash]
+    or                  ; [slot] Authority uses the fourth word.
 }
 
 ;;; [...] -> [nonzero, ...]. OR the first 32 value bytes with the last
@@ -247,7 +252,10 @@ load_key_record:
     ;; Keep the base slot for a subsequent write.
     push ENTRY_HASH_BYTES ; [len, op]
     push HASH_INPUT     ; [off, len, op]
-    keccak256           ; [slot, op]
+    keccak256           ; [hash, op]
+    push SLOT_TAG_MASK  ; [mask, hash, op]
+    not                 ; [base_mask, hash, op]
+    and                 ; [slot, op] Align to a four-word base.
     dup1                ; [slot, slot, op]
     push SLOT           ; [ptr, slot, slot, op]
     mstore              ; [slot, op] {hash,KEY_PTR,SLOT=slot}
