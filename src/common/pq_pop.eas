@@ -13,10 +13,11 @@
 ;;; starting at proof_offset.
 
 ;;; EIP-7997 CREATE2 deployment address for bytecode/lean-xmss/leanxmss_initcode.hex
-;;; with salt 5845599 (see scripts/pq_verifier_addr.sh).
-#define VERIFIER = address(0x0435cdb9d078c10dd7bf49838f916c1a260c8483)
+;;; with salt 8465200 (see scripts/pq_verifier_addr.sh).
+#define VERIFIER = address(0xf6cc809047689a1adf3cee4f53d6f1aa980c8483)
 
-#define POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1")
+#define VALIDATOR_POP_DOMAIN = keccak256("leanXMSS validator registration proof of possession v1")
+#define BUILDER_POP_DOMAIN = keccak256("leanXMSS builder registration proof of possession v1")
 #define VERIFY_SELECTOR = selector("verify(bytes,bytes,bytes)")
 
 #define BLS_PUBKEY_SIZE = 48
@@ -33,15 +34,16 @@
 ;;; VerifyProofOfPossession computes the PoP message hash, ABI-encodes
 ;;; verify(pk, message, sig), calls the VERIFIER.
 ;;;
-;;; This leaves 0 on the stack if the signature is valid, and 1 otherwise.
+;;; This leaves 0 on the stack if the signature is valid, and a non-zero value
+;;; otherwise.
 ;;;
 ;;; Assumes memory past 0x98 has not been written (pk padding at 0xac..0xc4,
 ;;; m1 and message padding at 0x104..0x124, and sig padding at 0xa1c..0xa24
 ;;; remain zero). Overwrites memory [0x00, 0xa1c).
-#define %VerifyProofOfPossession(proof_offset) { ; []
-    ;; 1. Compute m0 = keccak256(POP_DOMAIN ++ uint256(chainid) ++ calldata[0:88]).
+#define %VerifyProofOfPossession(pop_domain, proof_offset) { ; []
+    ;; 1. Compute m0 = keccak256(pop_domain ++ uint256(chainid) ++ calldata[0:88]).
     ;;    Input is 32 + 32 + 88 = 152 bytes at memory [0x00, 0x98).
-    push POP_DOMAIN          ; [domain]
+    push $pop_domain         ; [domain]
     push 0                   ; [0, domain]
     mstore                   ; []
     chainid                  ; [chainid]
