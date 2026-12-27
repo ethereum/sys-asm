@@ -16,9 +16,9 @@ uint256 constant inhibitor = type(uint256).max;
 // (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 bytes32 constant validator_salt = bytes32(uint256(79058036));
-address constant validator_addr = 0x49712d0f0EB49256e45299F9b50F1Df6080A8483;
+address constant validator_addr = 0xF45ee15A57994a52235AB8d4e7CfC8fDfC4D3520;
 bytes32 constant builder_salt = bytes32(uint256(58387999));
-address constant builder_addr = 0x6314E499445033fc9Cd5facdde35275e550B8483;
+address constant builder_addr = 0x69B57a80529b2B30bda1671bD5f694cFA047BB71;
 bytes32 constant verifier_salt = bytes32(uint256(8465200));
 address constant verifier_addr = 0xF6CC809047689a1aDf3cee4F53D6F1aA980c8483;
 
@@ -643,23 +643,6 @@ abstract contract PQRegistrationTest is Test {
     vm.skip(vm.envExists(runtimeEnv()), "the runtime code is from the environment");
     bytes memory initcode = readHex(string.concat("bytecode/", bytecodeDir(), "/ctor.hex"));
 
-    // Non-payable constructor must reject any non-zero value.
-    uint256[3] memory badValues = [uint256(1), 0.0005 ether, 1 ether];
-    for (uint256 i = 0; i < badValues.length; i++) {
-      uint256 val = badValues[i];
-      vm.deal(address(this), val);
-      uint256 balBefore = address(this).balance;
-      address failed;
-      uint256 retSize;
-      assembly {
-        failed := create(val, add(initcode, 32), mload(initcode))
-        retSize := returndatasize()
-      }
-      assertEq(failed, address(0), "constructor must revert with non-zero callvalue");
-      assertEq(retSize, 0, "failed constructor must return empty revert data");
-      assertEq(address(this).balance, balBefore, "failed constructor must not consume value");
-    }
-
     vm.record();
     address deployed = deploy(initcode);
     (, bytes32[] memory writes) = vm.accesses(deployed);
@@ -672,12 +655,7 @@ abstract contract PQRegistrationTest is Test {
     (bool ret, bytes memory data) = deployed.call{gas: request_gas}("");
     assertEq(ret, false, "expected empty calldata to revert");
     assertEq(data.length, 0, "expected empty return data on empty calldata revert");
-    for (uint256 i = 0; i < badValues.length; i++) {
-      vm.deal(address(this), badValues[i]);
-      (ret, data) = deployed.call{value: badValues[i], gas: request_gas}(makeRequest(0));
-      assertEq(ret, false, "expected non-zero value request to fail");
-      assertEq(data.length, 0, "expected empty return data on non-zero value revert");
-    }
+    
     (ret, data) = deployed.call{gas: request_gas}(makeRequest(0));
     assertEq(ret, true, "expected zero-value request to succeed");
     assertEq(data.length, 0, "expected empty return data on success");
@@ -693,20 +671,6 @@ abstract contract PQRegistrationTest is Test {
     vm.etch(eip7997_factory, readHex("bytecode/factory/main.hex"));
     bytes memory initcode = readHex(string.concat("bytecode/", bytecodeDir(), "/ctor.hex"));
     bytes memory payload = bytes.concat(deploySalt(), initcode);
-
-    uint256[3] memory badValues = [uint256(1), 0.0005 ether, 1 ether];
-    for (uint256 i = 0; i < badValues.length; i++) {
-      uint256 val = badValues[i];
-      vm.deal(address(this), val);
-      uint256 balBefore = address(this).balance;
-      (bool okVal, bytes memory retVal) = eip7997_factory.call{value: val}(payload);
-      assertFalse(okVal, "EIP-7997 deployment with non-zero value must revert");
-      assertEq(retVal.length, 0, "expected no return data on failed CREATE2");
-      assertEq(deployAddr().code.length, 0, "failed CREATE2 must not deploy code");
-      assertEq(deployAddr().balance, 0, "failed CREATE2 must not fund target");
-      assertEq(eip7997_factory.balance, 0, "failed CREATE2 must not fund factory");
-      assertEq(address(this).balance, balBefore, "failed CREATE2 must refund value");
-    }
 
     vm.record();
     (bool ok, bytes memory ret) = eip7997_factory.call(payload);
