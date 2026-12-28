@@ -15,10 +15,10 @@ uint256 constant inhibitor = type(uint256).max;
 // EIP-7997 CREATE2 deployment salts and addresses for the EIP-8483 contracts
 // (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-bytes32 constant validator_salt = bytes32(uint256(79058036));
-address constant validator_addr = 0xF45ee15A57994a52235AB8d4e7CfC8fDfC4D3520;
-bytes32 constant builder_salt = bytes32(uint256(58387999));
-address constant builder_addr = 0x69B57a80529b2B30bda1671bD5f694cFA047BB71;
+bytes32 constant validator_salt = bytes32(uint256(2027595));
+address constant validator_addr = 0x8b60B223EedAaffD3d87794C0233a8cB540a8483;
+bytes32 constant builder_salt = bytes32(uint256(8768294));
+address constant builder_addr = 0xfdA7E1f25B9142e1E4E3e2B01cF8Be40620b8483;
 bytes32 constant verifier_salt = bytes32(uint256(8465200));
 address constant verifier_addr = 0xF6CC809047689a1aDf3cee4F53D6F1aA980c8483;
 
@@ -635,10 +635,10 @@ abstract contract PQRegistrationTest is Test {
   // deployment, zero fee and queue draining ----------------------------------
   // --------------------------------------------------------------------------
 
-  // testDeployment checks that the constructor is non-payable, deploys the
-  // runtime code and writes no storage, so the inhibitor slot is zero and the
-  // contract takes zero-value requests as soon as it is deployed while
-  // rejecting empty calldata and any non-zero value.
+  // testDeployment checks that the constructor deploys the runtime code and
+  // writes no storage, so the inhibitor slot is zero and the contract takes
+  // zero-value requests as soon as it is deployed while rejecting empty
+  // calldata and any non-zero value.
   function testDeployment() public {
     vm.skip(vm.envExists(runtimeEnv()), "the runtime code is from the environment");
     bytes memory initcode = readHex(string.concat("bytecode/", bytecodeDir(), "/ctor.hex"));
@@ -655,7 +655,13 @@ abstract contract PQRegistrationTest is Test {
     (bool ret, bytes memory data) = deployed.call{gas: request_gas}("");
     assertEq(ret, false, "expected empty calldata to revert");
     assertEq(data.length, 0, "expected empty return data on empty calldata revert");
-    
+    uint256[3] memory badValues = [uint256(1), 0.0005 ether, 1 ether];
+    for (uint256 i = 0; i < badValues.length; i++) {
+      vm.deal(address(this), badValues[i]);
+      (ret, data) = deployed.call{value: badValues[i], gas: request_gas}(makeRequest(0));
+      assertEq(ret, false, "expected non-zero value request to fail");
+      assertEq(data.length, 0, "expected empty return data on non-zero value revert");
+    }
     (ret, data) = deployed.call{gas: request_gas}(makeRequest(0));
     assertEq(ret, true, "expected zero-value request to succeed");
     assertEq(data.length, 0, "expected empty return data on success");
@@ -663,9 +669,8 @@ abstract contract PQRegistrationTest is Test {
   }
 
   // testCreate2Deployment checks that deploying ctor.hex through the EIP-7997
-  // CREATE2 factory rejects non-zero value (tested before deployment to rule
-  // out address collisions), then lands at deployAddr() with the expected
-  // runtime code and zero storage writes.
+  // CREATE2 factory lands at deployAddr() with the expected runtime code and
+  // zero storage writes.
   function testCreate2Deployment() public {
     vm.skip(vm.envExists(runtimeEnv()), "the runtime code is from the environment");
     vm.etch(eip7997_factory, readHex("bytecode/factory/main.hex"));
