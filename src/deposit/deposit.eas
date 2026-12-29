@@ -10,6 +10,16 @@
 #define PUBLIC_KEY_BYTES = 40
 #define MESSAGE_BYTES = 40
 #define PROOF_SIZE = 2264
+#define SET_INHIBITED_OP = 0x80
+#define VALIDATOR_CAPACITY_OP = 0x81
+#define BUILDER_CAPACITY_OP = 0x82
+#define SYSTEM = 0xfffffffffffffffffffffffffffffffffffffffe
+#define INHIBITED_SLOT = 0
+#define COUNT_BLOCK_SLOT = 1
+#define VALIDATOR_COUNT_SLOT = 2
+#define BUILDER_COUNT_SLOT = 3
+#define VALIDATOR_CAP = 64
+#define BUILDER_CAP = 64
 #define VALIDATOR_OP = 0x07
 #define BUILDER_OP = 0x08
 ;;; The signed configuration is the SSZ record without its final amount.
@@ -202,12 +212,51 @@
     jumpi @Reject       ; []
 }
 
+;;; Reserve a place for the current block and role.
+;;; In: [] {}  Out: [] {} with the selected count incremented
+#define %reserve_deposit(slot, cap) {
+    push INHIBITED_SLOT ; [slot]
+    sload               ; [inhibited]
+    jumpi @Reject       ; []
+
+    push COUNT_BLOCK_SLOT ; [slot]
+    sload               ; [count_block]
+    number              ; [block_number, count_block]
+    eq                  ; [same_block]
+    jumpi @read_count   ; []
+
+    ;; Reset both counts on the first accepted deposit in a new block.
+    number              ; [block_number]
+    push COUNT_BLOCK_SLOT ; [slot, block_number]
+    sstore              ; []
+    push ZERO           ; [zero]
+    push VALIDATOR_COUNT_SLOT ; [slot, zero]
+    sstore              ; []
+    push ZERO           ; [zero]
+    push BUILDER_COUNT_SLOT ; [slot, zero]
+    sstore              ; []
+
+read_count:
+    push $slot          ; [slot]
+    sload               ; [count]
+    dup1                ; [count, count]
+    push $cap           ; [cap, count, count]
+    gt                  ; [has_capacity, count]
+    iszero              ; [at_cap, count]
+    jumpi @Reject       ; [count]
+    push 1              ; [one, count]
+    add                 ; [next_count]
+    push $slot          ; [slot, next_count]
+    sstore              ; []
+}
+
 ;;; The operation byte doubles as the receipt tag. Amount is checked
 ;;; against call value and stays outside the signed registration fields.
 ;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
-#define %deposit(config, proof_domain, key_domain) {
+#define %deposit(config, proof_domain, key_domain, count_slot, cap) {
     %size(OP_BYTES + $config + AMOUNT_BYTES + PROOF_SIZE) ; []
     %payment(OP_BYTES + $config) ; []
+    %reserve_deposit($count_slot, $cap) ; []
     %digest($proof_domain, $config) ; [] {DIGEST=digest}
     %verify_proof(OP_BYTES + $config + AMOUNT_BYTES) ; [] {SCRATCH=VERIFIED}
     %Admit($key_domain) ; []
@@ -219,11 +268,14 @@
 }
 
 ;;; Dispatch by the first calldata byte.
-;;; In: [] {}  Out: [tag] at validator_deposit, [] at builder_deposit
+;;; In: [] {}  Out: [tag] at matched entry, [] at builder
     push ZERO           ; [calldata_start]
     calldataload        ; [head]
     push OP_SHIFT       ; [op_shift, head]
     shr                 ; [tag]
+    %select(SET_INHIBITED_OP, @set_inhibited) ; [tag]
+    %select(VALIDATOR_CAPACITY_OP, @validator_capacity) ; [tag]
+    %select(BUILDER_CAPACITY_OP, @builder_capacity) ; [tag]
     %select(VALIDATOR_OP, @validator_deposit) ; [tag]
     push BUILDER_OP     ; [builder_op, tag]
     eq                  ; [is_builder]
@@ -233,13 +285,83 @@
 ;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
 validator_deposit:
     pop                 ; []
-    %deposit(VALIDATOR_CONFIG, VALIDATOR_PROOF_DOMAIN, VALIDATOR_KEY_DOMAIN) ; []
+    %deposit(VALIDATOR_CONFIG, VALIDATOR_PROOF_DOMAIN, VALIDATOR_KEY_DOMAIN, VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
 
 ;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
 builder_deposit:
-    %deposit(BUILDER_CONFIG, BUILDER_PROOF_DOMAIN, BUILDER_KEY_DOMAIN) ; []
+    %deposit(BUILDER_CONFIG, BUILDER_PROOF_DOMAIN, BUILDER_KEY_DOMAIN, BUILDER_COUNT_SLOT, BUILDER_CAP) ; []
 
-;;; In: [] {}  Out: [] {} on revert
+;;; Set the admission inhibitor from a canonical zero or one.
+;;; In: [tag] {}  Out: [] {} on stop
+set_inhibited:
+    pop                 ; []
+    %size(2)            ; []
+    callvalue           ; [value]
+    caller              ; [caller, value]
+    push SYSTEM         ; [system, caller, value]
+    xor                 ; [wrong_caller, value]
+    or                  ; [invalid]
+    jumpi @Reject       ; []
+
+    push OP_BYTES       ; [flag_offset]
+    calldataload        ; [word]
+    push OP_SHIFT       ; [shift, word]
+    shr                 ; [flag]
+    dup1                ; [flag, flag]
+    push 1              ; [one, flag, flag]
+    lt                  ; [invalid, flag]
+    jumpi @Reject       ; [flag]
+    push INHIBITED_SLOT ; [slot, flag]
+    sstore              ; []
+    stop                ; []
+
+;;; Return zero while inhibited, or the remaining capacity for this block.
+;;; In: [] {}  Out: [] {SCRATCH=remaining} on return
+#define %remaining(slot, cap) {
+    %size(OP_BYTES)     ; []
+    callvalue           ; [value]
+    jumpi @Reject       ; []
+    push INHIBITED_SLOT ; [slot]
+    sload               ; [inhibited]
+    jumpi @zero_capacity ; []
+
+    push $cap           ; [cap]
+    push COUNT_BLOCK_SLOT ; [slot, cap]
+    sload               ; [count_block, cap]
+    number              ; [block_number, count_block, cap]
+    xor                 ; [new_block, cap]
+    jumpi @return_word  ; [cap]
+
+    push $slot          ; [slot, cap]
+    sload               ; [count, cap]
+    swap1               ; [cap, count]
+    sub                 ; [remaining]
+    jump @return_word   ; [remaining]
+}
+
+;;; In: [tag] {}  Out: [] {SCRATCH=remaining} on return
+validator_capacity:
+    pop                 ; []
+    %remaining(VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
+
+;;; In: [tag] {}  Out: [] {SCRATCH=remaining} on return
+builder_capacity:
+    pop                 ; []
+    %remaining(BUILDER_COUNT_SLOT, BUILDER_CAP) ; []
+
+;;; In: [] {}  Out: [zero] {} at return_word
+zero_capacity:
+    push ZERO           ; [zero]
+
+;;; In: [value] {}  Out: [] {SCRATCH=value} on return
+return_word:
+    push SCRATCH        ; [cursor, value]
+    mstore              ; [] {SCRATCH=value}
+    push WORD_BYTES     ; [length]
+    push SCRATCH        ; [cursor, length]
+    return              ; []
+
+;;; In: [...] {}  Out: [] {} on revert
 Reject:
     push ZERO           ; [size]
     push ZERO           ; [offset, size]

@@ -16,8 +16,21 @@ and amount are little-endian uint64 values in Gwei.
 
 Every accepted call emits a zero-topic log containing the method byte
 and the exact SSZ record. EL groups separate lists for validator and
-builder requests in [consensus-specs PR 6117][izar]. Receipt extraction,
-request caps, and deployment are outside this draft.
+builder requests in [consensus-specs PR 6117][izar]. Receipt extraction
+and deployment are outside this draft.
+
+## Admission controls
+
+Both variants start inhibited. Only a zero-value call from
+`SYSTEM_ADDRESS` can set the Boolean inhibitor. Its calldata is
+`0x8000` to activate or `0x8001` to inhibit. Toggling admission
+preserves the current block's counts.
+
+Each role admits up to 64 deposits per block. The role counts
+start again when the block number changes. Failed deposits
+consume no capacity. The public read-only calls `0x81` and `0x82`
+return the remaining validator and builder capacity respectively,
+as a 32-byte big-endian word. They return zero while inhibited.
 
 The registry variant requires a writer grant and rejects occupied
 keys. Validator and builder occupancy domains are separate, so the
