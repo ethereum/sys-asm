@@ -97,7 +97,8 @@
     %registry_lookup($key_domain) ; [] {KEY=key, REGISTRY_WORD=word}
     push REGISTRY_WORD  ; [cursor]
     mload               ; [word]
-    iszero              ; [unknown_key]
+    push OCCUPIED       ; [occupied, word]
+    xor                 ; [not_occupied]
     jumpi @Reject       ; []
 }
 
