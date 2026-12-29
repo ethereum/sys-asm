@@ -15,9 +15,8 @@
 #define BUILDER_CAPACITY_OP = 0x82
 #define SYSTEM = 0xfffffffffffffffffffffffffffffffffffffffe
 #define INHIBITED_SLOT = 0
-#define COUNT_BLOCK_SLOT = 1
-#define VALIDATOR_COUNT_SLOT = 2
-#define BUILDER_COUNT_SLOT = 3
+#define VALIDATOR_COUNT_SLOT = 1
+#define BUILDER_COUNT_SLOT = 2
 #define VALIDATOR_CAP = 64
 #define BUILDER_CAP = 64
 #define VALIDATOR_OP = 0x07
@@ -219,24 +218,6 @@
     sload               ; [inhibited]
     jumpi @Reject       ; []
 
-    push COUNT_BLOCK_SLOT ; [slot]
-    sload               ; [count_block]
-    number              ; [block_number, count_block]
-    eq                  ; [same_block]
-    jumpi @read_count   ; []
-
-    ;; Reset both counts on the first accepted deposit in a new block.
-    number              ; [block_number]
-    push COUNT_BLOCK_SLOT ; [slot, block_number]
-    sstore              ; []
-    push ZERO           ; [zero]
-    push VALIDATOR_COUNT_SLOT ; [slot, zero]
-    sstore              ; []
-    push ZERO           ; [zero]
-    push BUILDER_COUNT_SLOT ; [slot, zero]
-    sstore              ; []
-
-read_count:
     push $slot          ; [slot]
     sload               ; [count]
     dup1                ; [count, count]
@@ -267,8 +248,11 @@ read_count:
     stop                ; []
 }
 
-;;; Dispatch by the first calldata byte.
+;;; Empty calldata resets capacity. Other calls dispatch by their tag.
 ;;; In: [] {}  Out: [tag] at matched entry, [] at builder
+    calldatasize        ; [size]
+    iszero              ; [empty]
+    jumpi @reset_counts ; []
     push ZERO           ; [calldata_start]
     calldataload        ; [head]
     push OP_SHIFT       ; [op_shift, head]
@@ -291,17 +275,35 @@ validator_deposit:
 builder_deposit:
     %deposit(BUILDER_CONFIG, BUILDER_PROOF_DOMAIN, BUILDER_KEY_DOMAIN, BUILDER_COUNT_SLOT, BUILDER_CAP) ; []
 
-;;; Set the admission inhibitor from a canonical zero or one.
-;;; In: [tag] {}  Out: [] {} on stop
-set_inhibited:
-    pop                 ; []
-    %size(2)            ; []
+;;; Authenticate a zero-value system hook.
+;;; In: [] {}  Out: [] {}
+#define %system {
     callvalue           ; [value]
     caller              ; [caller, value]
     push SYSTEM         ; [system, caller, value]
     xor                 ; [wrong_caller, value]
     or                  ; [invalid]
     jumpi @Reject       ; []
+}
+
+;;; Reset both counters before user transactions without changing admission.
+;;; In: [] {}  Out: [] {} on stop
+reset_counts:
+    %system             ; []
+    push ZERO           ; [zero]
+    push VALIDATOR_COUNT_SLOT ; [slot, zero]
+    sstore              ; []
+    push ZERO           ; [zero]
+    push BUILDER_COUNT_SLOT ; [slot, zero]
+    sstore              ; []
+    stop                ; []
+
+;;; Set the admission inhibitor from a canonical zero or one.
+;;; In: [tag] {}  Out: [] {} on stop
+set_inhibited:
+    pop                 ; []
+    %size(2)            ; []
+    %system             ; []
 
     push OP_BYTES       ; [flag_offset]
     calldataload        ; [word]
@@ -326,12 +328,6 @@ set_inhibited:
     jumpi @zero_capacity ; []
 
     push $cap           ; [cap]
-    push COUNT_BLOCK_SLOT ; [slot, cap]
-    sload               ; [count_block, cap]
-    number              ; [block_number, count_block, cap]
-    xor                 ; [new_block, cap]
-    jumpi @return_word  ; [cap]
-
     push $slot          ; [slot, cap]
     sload               ; [count, cap]
     swap1               ; [cap, count]

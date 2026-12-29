@@ -26,11 +26,14 @@ Both variants start inhibited. Only a zero-value call from
 `0x8000` to activate or `0x8001` to inhibit. Toggling admission
 preserves the current block's counts.
 
-Each role admits up to 64 deposits per block. The role counts
-start again when the block number changes. Failed deposits
-consume no capacity. The public read-only calls `0x81` and `0x82`
-return the remaining validator and builder capacity respectively,
-as a 32-byte big-endian word. They return zero while inhibited.
+Each role admits up to 64 deposits per block. Before user transactions,
+EL calls the deposit contract from `SYSTEM_ADDRESS` with empty calldata
+and zero value to reset both counts. The hook leaves the inhibitor
+intact. Failed deposits consume no capacity.
+
+The public read-only calls `0x81` and `0x82` return remaining validator and
+builder capacity as a 32-byte big-endian word. They return zero while
+inhibited.
 
 The registry variant requires a writer grant and rejects occupied
 keys. Validator and builder occupancy domains are separate, so the
