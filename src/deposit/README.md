@@ -35,3 +35,10 @@ address `0x0435cdb9d078c10dd7bf49838f916c1a260c8483`.
 
 [izar]: https://github.com/ethereum/consensus-specs/pull/6117
 [registry]: https://github.com/ethereum/sys-asm/pull/65
+
+## Source
+
+The GEAS sources are adapted from system-contracts revision
+`982827c4137e47c787bd9997368999ccb9d67e3a` under the accompanying MIT license.
+
+The System Registry dependency was checked at draft PR 65 head `4f7bc49`.
