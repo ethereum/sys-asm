@@ -3,30 +3,34 @@
 ;;;
 ;;; A caller (expected to be a builder's execution address) submits a 48-byte
 ;;; builder public key, 40 bytes of post-quantum material and a 2264-byte
-;;; leanXMSS signature. The contract charges a fee, checks the signature and
-;;; queues a record of
+;;; leanXMSS signature. The contract charges no fee, rejects any ETH sent
+;;; (msg.value == 0) and any other calldata size (including empty calldata from
+;;; a non-system caller), checks the signature and queues a record of
 ;;;
 ;;;     source_address (20) ++ builder_pubkey (48) ++ pq_data (40)
 ;;;
-;;; and, when called by the system address at the end of a block, dequeues up
-;;; to MAX_PER_BLOCK records and returns them concatenated. The consensus layer
-;;; checks that source_address controls the builder.
+;;; and, when called by the system address with empty calldata at the end of a
+;;; block, dequeues up to MAX_PER_BLOCK records and returns them concatenated.
+;;; The consensus layer checks that source_address controls the builder.
 ;;;
 ;;; pq_data is a leanXMSS public key (P (20) ++ root (20)), and the signature
 ;;; is a proof of possession by that key which binds it to the builder public
-;;; key. This contract verifies the signature via STATICCALL to the standalone
-;;; leanXMSS verifier (see common/pq_pop.eas) and reverts unless it returns
-;;; true. The signature is neither stored nor logged.
+;;; key, the builder role (BUILDER_POP_DOMAIN), and chainid. This contract
+;;; verifies the signature via STATICCALL to the standalone leanXMSS verifier
+;;; (see common/pq_pop.eas) and reverts unless it returns true. The signature
+;;; is neither stored nor logged.
 ;;;
 ;;; The queue and storage layout of each item are identical to the EIP-7251
-;;; consolidation request contract. The fee and the system call are those of
-;;; the validator PQ registration contract
-;;; (pq_validator_registrations/main.eas): every request pays the fixed FEE,
+;;; consolidation request contract. The zero-fee policy and the system call are
+;;; those of the validator PQ registration contract
+;;; (pq_validator_registrations/main.eas): there is no fee, no fee controller,
+;;; and no fee getter, and every non-system call must send zero value, both
 ;;; before and after the fork that starts the system call. Storage slot 1 is
 ;;; unused so the queue starts at the same slot as in the other request
-;;; contracts. A system call with non-empty calldata disables the queue by
-;;; storing INHIBITOR in slot 0, and a system call with empty calldata stores
-;;; zero to enable it.
+;;; contracts. A system call with non-empty calldata short-circuits before
+;;; reading the queue, storing INHIBITOR in slot 0 and returning empty data
+;;; without dequeuing or updating queue pointers; a system call with empty
+;;; calldata dequeues requests and stores zero in slot 0 to enable the queue.
 
 #pragma target "prague"
 
@@ -44,8 +48,6 @@
 #define QUEUE_OFFSET = 4
 
 #define INHIBITOR = (1 << 256) - 1 ; the queue is disabled, requests revert
-
-#define FEE = 500000000000000 ; 0.0005 ETH
 
 #define MAX_PER_BLOCK = 1024
 
@@ -72,6 +74,10 @@
 ;;; USER SUBROUTINE ------------------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 
+    ;; Reject any value on non-system calls to prevent lost funds.
+    callvalue              ; [callvalue]
+    jumpi @revert          ; []
+
     ;; Revert while the queue is disabled.
     push SLOT_INHIBITOR    ; [inhibitor_slot]
     sload                  ; [inhibitor]
@@ -79,31 +85,13 @@
     eq                     ; [INHIBITOR == inhibitor]
     jumpi @revert          ; []
 
-    ;; Fixed fee for every request.
-    push FEE               ; [req_fee]
+    ;; Require calldatasize == REQUEST_SIZE (2352 bytes); anything else
+    ;; (including empty calldata) reverts.
+    calldatasize           ; [calldatasize]
+    push REQUEST_SIZE      ; [REQUEST_SIZE, calldatasize]
+    xor                    ; [REQUEST_SIZE != calldatasize]
+    jumpi @revert          ; []
 
-    ;; If calldatasize matches the expected request size, add the request.
-    calldatasize           ; [calldatasize, req_fee]
-    push REQUEST_SIZE      ; [REQUEST_SIZE, calldatasize, req_fee]
-    eq                     ; [REQUEST_SIZE == calldatasize, req_fee]
-    jumpi @handle_input    ; [req_fee]
-
-    ;; Otherwise calldatasize must be zero (fee getter).
-    calldatasize           ; [calldatasize, req_fee]
-    jumpi @revert          ; [req_fee]
-
-    ;; Reject any value on the read path to prevent lost funds.
-    callvalue              ; [value, req_fee]
-    jumpi @revert          ; [req_fee]
-
-    ;; Return req_fee.
-    push 0                 ; [0, req_fee]
-    mstore                 ; []
-    push 32                ; [32]
-    push 0                 ; [0, 32]
-    return                 ; []
-
-handle_input:
     ;; Write path. Request layout:
     ;;
     ;;  +--------+---------+-----------+
@@ -111,21 +99,17 @@ handle_input:
     ;;  +--------+---------+-----------+
     ;;      48        40        2264
 
-    ;; Check that the value covers the fee.
-    callvalue              ; [callvalue, req_fee]
-    lt                     ; [callvalue < req_fee]
-    jumpi @revert          ; []
-
     ;; Check the proof of possession before anything is written. It is a
     ;; leanXMSS signature at any leaf, by the key in pq_data. The message it
-    ;; signs binds that key to the builder public key and to the chain: it is
-    ;; a hash over the domain, chain id and the input (the first 88 bytes of
-    ;; the request), padded with eight zero bytes to 40 bytes.
-    %VerifyProofOfPossession(INPUT_SIZE) ; [err]
+    ;; signs binds that key to the builder public key, the builder role, and
+    ;; the chain: it is a hash over BUILDER_POP_DOMAIN, chain id, and the input
+    ;; (the first 88 bytes of the request), padded with eight zero bytes to 40
+    ;; bytes.
+    %VerifyProofOfPossession(BUILDER_POP_DOMAIN, INPUT_SIZE) ; [err]
     jumpi @revert          ; []
 
-    ;; The request pays the fee and its proof is valid. Compute the base
-    ;; storage slot of the new queue item.
+    ;; The request proof is valid. Compute the base storage slot of the new
+    ;; queue item.
     push QUEUE_TAIL        ; [tail_idx_slot]
     sload                  ; [tail_idx]
     dup1                   ; [tail_idx, tail_idx]
@@ -198,17 +182,25 @@ handle_input:
 ;;; SYSTEM SUBROUTINE ----------------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 ;;;
-;;; Dequeue up to MAX_PER_BLOCK records and return them as a contiguous byte
-;;; array of RECORD_SIZE byte records:
+;;; If calldata is non-empty, short-circuit: store INHIBITOR into slot 0 and
+;;; return empty data without dequeuing or updating the queue pointers.
+;;;
+;;; Otherwise, dequeue up to MAX_PER_BLOCK records and return them as a
+;;; contiguous byte array of RECORD_SIZE byte records:
 ;;;
 ;;;  +------+--------+---------+
 ;;;  | addr | pubkey | pq_data |
 ;;;  +------+--------+---------+
 ;;;     20      48        40
 ;;;
-;;; Then update the inhibitor slot.
+;;; Then clear the inhibitor slot to zero.
 
 read_requests:
+    ;; Any non-empty calldata disables the queue immediately without dequeuing
+    ;; or touching the queue pointers, returning empty data.
+    calldatasize           ; [calldatasize]
+    jumpi @set_inhibitor   ; []
+
     ;; count = tail - head
     push QUEUE_TAIL        ; [tail_idx_slot]
     sload                  ; [tail_idx]
@@ -311,7 +303,7 @@ update_head:               ; [i, count, head_idx, tail_idx]
     swap1                  ; [new_head_idx, count]
     push QUEUE_HEAD        ; [head_idx_slot, new_head_idx, count]
     sstore                 ; [count]
-    jump @update_inhibitor ; [count]
+    jump @clear_inhibitor  ; [count]
 
 reset_queue:
     swap1                  ; [new_head_idx, count]
@@ -323,20 +315,10 @@ reset_queue:
     push QUEUE_TAIL        ; [tail_slot, 0, count]
     sstore                 ; [count]
 
-update_inhibitor:
-    ;; If the system call receives any input, disable the queue by storing
-    ;; INHIBITOR into the inhibitor slot; otherwise store zero to enable it.
-    calldatasize           ; [calldatasize, count]
-    jumpi @set_inhibitor   ; [count]
-
+clear_inhibitor:           ; [count]
+    ;; Clear the inhibitor slot (re-enabling the queue if it was disabled).
     push 0                 ; [0, count]
-    jump @store_inhibitor  ; [0, count]
-
-set_inhibitor:             ; [count]
-    push INHIBITOR         ; [inhibitor, count]
-
-store_inhibitor:           ; [inhibitor, count]
-    push SLOT_INHIBITOR    ; [inhibitor_slot, inhibitor, count]
+    push SLOT_INHIBITOR    ; [inhibitor_slot, 0, count]
     sstore                 ; [count]
 
     ;; Return count * RECORD_SIZE bytes.
@@ -344,6 +326,12 @@ store_inhibitor:           ; [inhibitor, count]
     mul                    ; [size]
     push 0                 ; [0, size]
     return                 ; []
+
+set_inhibitor:             ; []
+    push INHIBITOR         ; [inhibitor]
+    push SLOT_INHIBITOR    ; [inhibitor_slot, inhibitor]
+    sstore                 ; []
+    stop                   ; []
 
 revert:                    ; [...]
     push 0                 ; [size]

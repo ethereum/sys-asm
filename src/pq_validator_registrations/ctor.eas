@@ -3,7 +3,8 @@
 ;;; Writes no storage so the inhibitor slot starts at zero and requests can be
 ;;; queued as soon as the contract is deployed.
 
-    ;; Copy and return the runtime code.
+#pragma target "shanghai"
+
     push len(code)       ; [len]
     dup1                 ; [len, len]
     push @code           ; [codeOffset, len, len]
