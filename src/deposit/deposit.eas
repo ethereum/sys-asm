@@ -211,9 +211,10 @@
     jumpi @Reject       ; []
 }
 
-;;; Require open admission and capacity for this role.
-;;; In: [] {}  Out: [count] {}
-#define %check_deposit_capacity(slot, cap) {
+;;; Reserve one place in this role's deposit allowance.
+;;; A later revert rolls back the counter increment.
+;;; In: [] {}  Out: [] {}
+#define %reserve_deposit(slot, cap) {
     push INHIBITED_SLOT ; [slot]
     sload               ; [inhibited]
     jumpi @Reject       ; []
@@ -225,6 +226,10 @@
     gt                  ; [has_capacity, count]
     iszero              ; [at_cap, count]
     jumpi @Reject       ; [count]
+    push 1              ; [one, count]
+    add                 ; [next_count]
+    push $slot          ; [slot, next_count]
+    sstore              ; []
 }
 
 ;;; The operation byte doubles as the receipt tag. Amount is checked
@@ -233,14 +238,7 @@
 #define %deposit(config, proof_domain, key_domain, count_slot, cap) {
     %size(OP_BYTES + $config + AMOUNT_BYTES + PROOF_SIZE) ; []
     %payment(OP_BYTES + $config) ; []
-    %check_deposit_capacity($count_slot, $cap) ; [count]
-
-    ;; Count the deposit. A later revert rolls back this write.
-    push 1              ; [one, count]
-    add                 ; [next_count]
-    push $count_slot    ; [slot, next_count]
-    sstore              ; []
-
+    %reserve_deposit($count_slot, $cap) ; []
     %digest($proof_domain, $config) ; [] {DIGEST=digest}
     %verify_proof(OP_BYTES + $config + AMOUNT_BYTES) ; [] {SCRATCH=VERIFIED}
     %Admit($key_domain) ; []
