@@ -29,6 +29,11 @@ The bytecode must be committed alongside any assembly code changes.
 For contracts which are already deployed, the bytecode is not allowed to change,
 so any refactorings, etc. must ensure it is unmodified.
 
+## Draft Izar deposits
+
+See [the deposit variants](src/deposit/README.md) for the registry-backed
+and stateless contracts and their provisional dependencies.
+
 ## Testing
 
 The tests can be executed using `make test`:

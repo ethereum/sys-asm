@@ -1,0 +1,94 @@
+;;; Admit one deposit for each key in each role.
+;;; The deployment needs a writer grant from the System Registry.
+;;; An existing nonzero word blocks admission.
+#pragma target "prague"
+#define REGISTRY = 0x0000000000000000000000000000000000008395
+#define REGISTRY_KEY_INPUT_BYTES = WORD_BYTES + PUBLIC_KEY_BYTES
+#define GET_SELECTOR = .selector("getValue(bytes32)") << ABI_SHIFT
+#define SET_SELECTOR = .selector("setValue(bytes32,bytes32)") << ABI_SHIFT
+#define REGISTRY_READ_BYTES = SECOND_ARG
+#define REGISTRY_WRITE_BYTES = SECOND_ARG + WORD_BYTES
+#define KEY = 0xa40
+#define REGISTRY_WORD = 0xae0
+#define OCCUPIED = 1
+
+;;; Save the application key and read its word using the System Registry.
+;;; In: [] {}  Out: [] {KEY=key, REGISTRY_WORD=word}
+;;; Scratch is clobbered by the hash preimage and read calldata.
+#define %registry_lookup(domain) {
+    ;; Hash the role domain and parameter-first public key.
+    %Store($domain, SCRATCH) ; [] {SCRATCH=domain}
+    %Copy(PUBLIC_KEY_BYTES, OP_BYTES, WORD_BYTES) ; [] {WORD_BYTES=public_key}
+    push REGISTRY_KEY_INPUT_BYTES ; [length]
+    push SCRATCH        ; [scratch, length]
+    keccak256           ; [key]
+    push KEY            ; [cursor, key]
+    mstore              ; [] {KEY=key}
+
+    ;; Encode getValue(key) in scratch.
+    %Store(GET_SELECTOR, SCRATCH) ; [] {SCRATCH=selector_word}
+    ;; The selector store overlaps the argument, so write the key last.
+    push KEY            ; [cursor]
+    mload               ; [key]
+    push FIRST_ARG      ; [first_arg, key]
+    mstore              ; [] {FIRST_ARG=key}
+
+    ;; Read the key and require an exact word result.
+    push WORD_BYTES     ; [out_len]
+    push REGISTRY_WORD  ; [out, out_len]
+    push REGISTRY_READ_BYTES ; [in_len, out, out_len]
+    push SCRATCH        ; [in, in_len, out, out_len]
+    push REGISTRY       ; [to, in, in_len, out, out_len]
+    gas                 ; [gas, to, in, in_len, out, out_len]
+    staticcall          ; [ok] {REGISTRY_WORD=returndata[:32]}
+    iszero              ; [failed]
+    returndatasize      ; [ret_len, failed]
+    push WORD_BYTES     ; [word_bytes, ret_len, failed]
+    xor                 ; [bad_length, failed]
+    or                  ; [invalid]
+    jumpi @Reject       ; []
+}
+
+;;; [value] -> []. Require an actual account and empty write output.
+;;; In: [value] {KEY=key}  Out: [] {SCRATCH=setValue calldata}
+#define %write_registry {
+    ;; Encode setValue(key, value) at the start of scratch.
+    push SECOND_ARG     ; [second_arg, value]
+    mstore              ; [] {SECOND_ARG=value}
+    %Store(SET_SELECTOR, SCRATCH) ; [] {SCRATCH=selector_word}
+    push KEY            ; [cursor]
+    mload               ; [key]
+    push FIRST_ARG      ; [first_arg, key]
+    mstore              ; [] {FIRST_ARG=key}
+
+    ;; Require registry code and an empty successful result.
+    push REGISTRY       ; [registry]
+    extcodesize         ; [code_size]
+    iszero              ; [missing]
+    jumpi @Reject       ; []
+    push ZERO           ; [out_len]
+    push SCRATCH        ; [out, out_len]
+    push REGISTRY_WRITE_BYTES ; [in_len, out, out_len]
+    push SCRATCH        ; [in, in_len, out, out_len]
+    push ZERO           ; [value, in, in_len, out, out_len]
+    push REGISTRY       ; [to, value, in, in_len, out, out_len]
+    gas                 ; [gas, to, value, in, in_len, out, out_len]
+    call                ; [ok]
+    iszero              ; [failed]
+    returndatasize      ; [ret_len, failed]
+    or                  ; [invalid]
+    jumpi @Reject       ; []
+}
+
+;;; Reject an occupied key and persist its first deposit.
+;;; In: [] {}  Out: [] {KEY=key, REGISTRY_WORD=word, SCRATCH=setValue calldata}
+#define %Admit(key_domain) {
+    %registry_lookup($key_domain) ; [] {KEY=key, REGISTRY_WORD=word}
+    push REGISTRY_WORD  ; [cursor]
+    mload               ; [word]
+    jumpi @Reject       ; []
+    push OCCUPIED       ; [value]
+    %write_registry     ; [] {SCRATCH=setValue calldata}
+}
+
+#include "../deposit.eas"

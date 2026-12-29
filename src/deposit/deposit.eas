@@ -1,0 +1,246 @@
+;;; Izar deposit variants. See README.md for the wire format.
+;;; Stack entries are listed top first. Braces show memory writes.
+
+#define ZERO = 0
+#define SCRATCH = 0
+#define WORD_BYTES = 32
+#define BYTE_BITS = 8
+#define OP_BYTES = 1
+#define OP_SHIFT = (WORD_BYTES - OP_BYTES) * BYTE_BITS
+#define PUBLIC_KEY_BYTES = 40
+#define MESSAGE_BYTES = 40
+#define PROOF_SIZE = 2264
+#define VALIDATOR_OP = 0x07
+#define BUILDER_OP = 0x08
+;;; The signed configuration is the SSZ record without its final amount.
+;;; Validator: public key, VRF root, execution address, max balance (LE).
+;;; Builder: public key, execution address.
+#define VRF_ROOT_BYTES = 40
+#define EXECUTION_ADDRESS_BYTES = 20
+#define MAX_EFFECTIVE_BALANCE_BYTES = 8
+#define BUILDER_CONFIG = PUBLIC_KEY_BYTES + EXECUTION_ADDRESS_BYTES
+#define VALIDATOR_CONFIG = BUILDER_CONFIG + VRF_ROOT_BYTES + MAX_EFFECTIVE_BALANCE_BYTES
+#define MIN_DEPOSIT_GWEI = 1000000000
+#define VALIDATOR_PROOF_DOMAIN = .keccak256("PQ validator deposit v2")
+#define BUILDER_PROOF_DOMAIN = .keccak256("PQ builder deposit v2")
+#define VERIFIER = 0x0435cdb9d078c10dd7bf49838f916c1a260c8483
+#define CONFIG_AT = 2 * WORD_BYTES
+#define DIGEST = 0xa60
+#define VERIFIED = 1
+#define VALIDATOR_KEY_DOMAIN = .keccak256("PQ validator key occupancy")
+#define BUILDER_KEY_DOMAIN = .keccak256("PQ builder key occupancy")
+
+#define ABI_SELECTOR_BYTES = 4
+#define ABI_SHIFT = (WORD_BYTES - ABI_SELECTOR_BYTES) * BYTE_BITS
+#define VERIFY_SELECTOR = .selector("verify(bytes,bytes,bytes)") << ABI_SHIFT
+#define FIRST_ARG = ABI_SELECTOR_BYTES ; First external ABI argument.
+#define SECOND_ARG = FIRST_ARG + WORD_BYTES ; Second external ABI argument.
+#define AMOUNT_BYTES = 8 ; Width of the little-endian gwei amount.
+#define AMOUNT_SHIFT = (WORD_BYTES - AMOUNT_BYTES) * BYTE_BITS
+;;; Drop calldata after the amount before reversing its eight bytes.
+#define PAIR_BITS = 2 * BYTE_BITS ; Width of a pair of bytes.
+#define HALF_BITS = 4 * BYTE_BITS ; Width of half of a uint64.
+#define BYTE_MASK = 0x00ff00ff00ff00ff ; Low byte of each pair.
+#define PAIR_MASK = 0x0000ffff0000ffff ; Low pair of each half.
+#define HALF_MASK = 0x00000000ffffffff ; Low half of the uint64.
+#define WEI_PER_GWEI = 1000000000 ; Principal conversion.
+
+;;; Dynamic ABI offsets are relative to the byte after the selector.
+#define VERIFY_KEY_OFFSET = 96 ; Three dynamic head words.
+#define VERIFY_MSG_OFFSET = 192 ; After the padded key tail.
+#define VERIFY_PROOF_OFFSET = 288 ; After the padded message tail.
+#define VERIFY_PROOF_HEAD = SECOND_ARG + WORD_BYTES ; Third offset word.
+#define VERIFY_KEY_LEN = FIRST_ARG + VERIFY_KEY_OFFSET ; Key length word.
+#define VERIFY_KEY_AT = VERIFY_KEY_LEN + WORD_BYTES ; Key data.
+#define VERIFY_KEY_TAIL = VERIFY_KEY_AT + WORD_BYTES ; Clear key padding.
+#define VERIFY_MSG_LEN = FIRST_ARG + VERIFY_MSG_OFFSET ; Message length word.
+#define VERIFY_MSG_AT = VERIFY_MSG_LEN + WORD_BYTES ; Digest starts here.
+#define VERIFY_MSG_TAIL = VERIFY_MSG_AT + WORD_BYTES ; Zero suffix and padding.
+#define VERIFY_PROOF_LEN = FIRST_ARG + VERIFY_PROOF_OFFSET ; Proof length word.
+#define VERIFY_PROOF_AT = VERIFY_PROOF_LEN + WORD_BYTES ; Proof data.
+#define VERIFY_PROOF_PAD = 8 ; ABI padding after the 2,264-byte proof.
+#define VERIFY_CALL_BYTES = VERIFY_PROOF_AT + PROOF_SIZE + VERIFY_PROOF_PAD
+#define VERIFY_LAST_WORD = VERIFY_CALL_BYTES - WORD_BYTES ; Last ABI word.
+
+;;; Require exact calldata length.
+;;; In: [] {}  Out: [] {}
+#define %size(expected) {
+    calldatasize        ; [actual]
+    push $expected      ; [expected, actual]
+    xor                 ; [mismatch]
+    jumpi @Reject       ; []
+}
+
+;;; Store one word at a constant offset.
+;;; In: [] {}  Out: [] {offset=value}
+#define %Store(value, offset) {
+    push $value         ; [value]
+    push $offset        ; [offset, value]
+    mstore              ; [] {offset=value}
+}
+
+;;; Copy a fixed-width calldata slice.
+;;; In: [] {}  Out: [] {dest=calldata[source:source+size]}
+#define %Copy(size, source, dest) {
+    push $size          ; [size]
+    push $source        ; [source, size]
+    push $dest          ; [dest, source, size]
+    calldatacopy        ; [] {dest=calldata[source:source+size]}
+}
+
+;;; Jump to the handler on a match, keeping the tag on the stack.
+;;; In: [tag] {}  Out: [tag] {}
+#define %select(operation, label) {
+    dup1                ; [tag, tag]
+    push $operation     ; [operation, tag, tag]
+    eq                  ; [match, tag]
+    push $label         ; [label, match, tag]
+    jumpi               ; [tag]
+}
+
+#define %swap_groups(bits, mask) {
+    ;; Move high groups down. Keep the mask for the low groups.
+    push $mask          ; [mask, word]
+    dup2                ; [word, mask, word]
+    push $bits          ; [bits, word, mask, word]
+    shr                 ; [shifted, mask, word]
+    dup2                ; [mask, shifted, mask, word]
+    and                 ; [moved_down, mask, word]
+
+    ;; Move low groups up and combine the disjoint lanes.
+    swap2               ; [word, mask, moved_down]
+    and                 ; [low_groups, moved_down]
+    push $bits          ; [bits, low_groups, moved_down]
+    shl                 ; [moved_up, moved_down]
+    or                  ; [swapped]
+}
+
+;;; Require at least 1 ETH of declared principal and an exact wei payment.
+;;; In: [] {}  Out: [] {}
+#define %payment(offset) {
+    ;; Keep only the amount bytes. Reverse bytes, pairs, then halves.
+    push $offset        ; [offset]
+    calldataload        ; [calldata_word]
+    push AMOUNT_SHIFT   ; [shift, calldata_word]
+    shr                 ; [amount_le]
+    %swap_groups(BYTE_BITS, BYTE_MASK) ; [swapped_bytes]
+    %swap_groups(PAIR_BITS, PAIR_MASK) ; [swapped_pairs]
+    %swap_groups(HALF_BITS, HALF_MASK) ; [amount]
+
+    ;; Reject principal below the minimum or a mismatched payment.
+    dup1                ; [amount, amount]
+    push MIN_DEPOSIT_GWEI ; [minimum, amount, amount]
+    gt                  ; [below_minimum, amount]
+    swap1               ; [amount, below_minimum]
+    push WEI_PER_GWEI   ; [rate, amount, below_minimum]
+    mul                 ; [expected_wei, below_minimum]
+    callvalue           ; [paid_wei, expected_wei, below_minimum]
+    xor                 ; [mismatch, below_minimum]
+    or                  ; [invalid]
+    jumpi @Reject       ; []
+}
+
+;;; Hash role domain || chain ID (32-byte big-endian) || configuration.
+;;; The verifier receives the digest followed by eight zero bytes.
+;;; In: [] {}  Out: [] {DIGEST=digest}
+#define %digest(domain, config_bytes) {
+    %Store($domain, SCRATCH) ; [] {SCRATCH=domain}
+    chainid             ; [chain_id]
+    push WORD_BYTES     ; [chain_at, chain_id]
+    mstore              ; [] {WORD_BYTES=chain_id}
+    %Copy($config_bytes, OP_BYTES, CONFIG_AT) ; [] {CONFIG_AT=config}
+    push CONFIG_AT + $config_bytes ; [length]
+    push SCRATCH        ; [scratch, length]
+    keccak256           ; [digest]
+    push DIGEST         ; [cursor, digest]
+    mstore              ; [] {DIGEST=digest}
+}
+
+;;; Verify using the shared Hegota verifier's exact 2,596-byte Solidity ABI.
+;;; Zero each tail's padding before copying its data.
+;;; In: [] {DIGEST=digest}  Out: [] {SCRATCH=VERIFIED}
+;;; The rest of scratch contains the ABI head and tails after the call.
+#define %verify_proof(proof_offset) {
+    ;; Write the selector and three offsets.
+    %Store(VERIFY_SELECTOR, SCRATCH) ; [] {SCRATCH=selector_word}
+    %Store(VERIFY_KEY_OFFSET, FIRST_ARG) ; [] {FIRST_ARG=key_offset}
+    %Store(VERIFY_MSG_OFFSET, SECOND_ARG) ; [] {SECOND_ARG=msg_offset}
+    %Store(VERIFY_PROOF_OFFSET, VERIFY_PROOF_HEAD) ; [] {proof_head=offset}
+
+    ;; Write the key, message and proof tails.
+    %Store(PUBLIC_KEY_BYTES, VERIFY_KEY_LEN) ; [] {VERIFY_KEY_LEN=key_bytes}
+    %Store(ZERO, VERIFY_KEY_TAIL) ; [] {VERIFY_KEY_TAIL=zero}
+    %Copy(PUBLIC_KEY_BYTES, OP_BYTES, VERIFY_KEY_AT) ; [] {key_at=public_key}
+    %Store(MESSAGE_BYTES, VERIFY_MSG_LEN) ; [] {VERIFY_MSG_LEN=message_bytes}
+    push DIGEST         ; [cursor]
+    mload               ; [digest]
+    push VERIFY_MSG_AT  ; [msg_at, digest]
+    mstore              ; [] {VERIFY_MSG_AT=digest}
+    %Store(ZERO, VERIFY_MSG_TAIL) ; [] {VERIFY_MSG_TAIL=zero}
+    %Store(PROOF_SIZE, VERIFY_PROOF_LEN) ; [] {VERIFY_PROOF_LEN=proof_bytes}
+    %Store(ZERO, VERIFY_LAST_WORD) ; [] {last_word=zero}
+    %Copy(PROOF_SIZE, $proof_offset, VERIFY_PROOF_AT) ; [] {proof_at=proof}
+
+    ;; Require call success and exactly one word equal to VERIFIED.
+    push WORD_BYTES     ; [out_len]
+    push SCRATCH        ; [out, out_len]
+    push VERIFY_CALL_BYTES ; [in_len, out, out_len]
+    push SCRATCH        ; [in, in_len, out, out_len]
+    push VERIFIER       ; [to, in, in_len, out, out_len]
+    gas                 ; [gas, to, in, in_len, out, out_len]
+    staticcall          ; [ok] {SCRATCH=returndata[:32]}
+    iszero              ; [failed]
+    returndatasize      ; [ret_len, failed]
+    push WORD_BYTES     ; [word_bytes, ret_len, failed]
+    xor                 ; [bad_length, failed]
+    or                  ; [invalid]
+    push SCRATCH        ; [scratch, invalid]
+    mload               ; [result, invalid]
+    push VERIFIED       ; [verified, result, invalid]
+    xor                 ; [bad_result, invalid]
+    or                  ; [invalid]
+    jumpi @Reject       ; []
+}
+
+;;; The operation byte doubles as the receipt tag. Amount is checked
+;;; against call value and stays outside the signed registration fields.
+;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
+#define %deposit(config, proof_domain, key_domain) {
+    %size(OP_BYTES + $config + AMOUNT_BYTES + PROOF_SIZE) ; []
+    %payment(OP_BYTES + $config) ; []
+    %digest($proof_domain, $config) ; [] {DIGEST=digest}
+    %verify_proof(OP_BYTES + $config + AMOUNT_BYTES) ; [] {SCRATCH=VERIFIED}
+    %Admit($key_domain) ; []
+    %Copy(OP_BYTES + $config + AMOUNT_BYTES, ZERO, SCRATCH) ; [] {SCRATCH=tag || record}
+    push OP_BYTES + $config + AMOUNT_BYTES ; [log_size]
+    push SCRATCH        ; [scratch, log_size]
+    log0                ; []
+    stop                ; []
+}
+
+;;; Dispatch by the first calldata byte.
+;;; In: [] {}  Out: [tag] at validator_deposit, [] at builder_deposit
+    push ZERO           ; [calldata_start]
+    calldataload        ; [head]
+    push OP_SHIFT       ; [op_shift, head]
+    shr                 ; [tag]
+    %select(VALIDATOR_OP, @validator_deposit) ; [tag]
+    push BUILDER_OP     ; [builder_op, tag]
+    eq                  ; [is_builder]
+    jumpi @builder_deposit ; []
+    jump @Reject        ; []
+
+;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
+validator_deposit:
+    pop                 ; []
+    %deposit(VALIDATOR_CONFIG, VALIDATOR_PROOF_DOMAIN, VALIDATOR_KEY_DOMAIN) ; []
+
+;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
+builder_deposit:
+    %deposit(BUILDER_CONFIG, BUILDER_PROOF_DOMAIN, BUILDER_KEY_DOMAIN) ; []
+
+;;; In: [] {}  Out: [] {} on revert
+Reject:
+    push ZERO           ; [size]
+    push ZERO           ; [offset, size]
+    revert              ; []

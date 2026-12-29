@@ -1,0 +1,7 @@
+;;; Admit deposits without an execution-layer occupancy check.
+#pragma target "prague"
+
+;;; In: [] {}  Out: [] {}
+#define %Admit(key_domain) {}
+
+#include "../deposit.eas"

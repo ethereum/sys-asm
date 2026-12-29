@@ -51,6 +51,13 @@ build: $(GEAS)
 	$(GEAS) -a -no-nl -o bytecode/pq_builder_registrations/main.hex src/pq_builder_registrations/main.eas
 	$(GEAS) -a -no-nl -o bytecode/pq_builder_registrations/ctor.hex src/pq_builder_registrations/ctor.eas
 
+	# Draft Izar deposits
+	mkdir -p bytecode/deposit/registry bytecode/deposit/stateless
+	$(GEAS) -a -no-nl -o bytecode/deposit/registry/main.hex src/deposit/registry/main.eas
+	$(GEAS) -a -no-nl -o bytecode/deposit/registry/ctor.hex src/deposit/registry/ctor.eas
+	$(GEAS) -a -no-nl -o bytecode/deposit/stateless/main.hex src/deposit/stateless/main.eas
+	$(GEAS) -a -no-nl -o bytecode/deposit/stateless/ctor.hex src/deposit/stateless/ctor.eas
+
 	# test helpers
 	mkdir -p bytecode/fake_expo_test
 	$(GEAS) -a -no-nl -o bytecode/fake_expo_test/main.hex src/common/fake_expo_test.eas
