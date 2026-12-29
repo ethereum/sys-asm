@@ -315,6 +315,7 @@ accum_loop:
     dup1                   ; [first, first, offset, slotbase, ..]
     push 0                 ; [0, first, first, offset, slotbase, ..]
     byte                   ; [sweep_hi, first, offset, slotbase, ..]
+
     dup3                   ; [offset, sweep_hi, first, offset, slotbase, ..]
     push 149               ; [149, offset, sweep_hi, first, offset, slotbase, ..]
     add                    ; [offset+149, sweep_hi, first, offset, slotbase, ..]
@@ -325,6 +326,7 @@ accum_loop:
     push 148               ; [148, offset, sweep_lo, offset, slotbase, ..]
     add                    ; [offset+148, sweep_lo, offset, slotbase, ..]
     mstore8                ; [offset, slotbase, ..]
+
     push 20                ; [20, offset, slotbase, ..]
     add                    ; [offset+20, slotbase, ..]
 
