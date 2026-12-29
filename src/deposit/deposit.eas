@@ -21,6 +21,8 @@
 #define BUILDER_CAP = 64
 #define VALIDATOR_OP = 0x07
 #define BUILDER_OP = 0x08
+#define VALIDATOR_TOP_UP_OP = 0x09
+#define BUILDER_TOP_UP_OP = 0x0a
 ;;; The signed configuration is the SSZ record without its final amount.
 ;;; Validator: public key, VRF root, execution address, max balance (LE).
 ;;; Builder: public key, execution address.
@@ -249,6 +251,20 @@
     stop                ; []
 }
 
+;;; Top-ups encode only the public key and amount and cannot create records.
+;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
+#define %top_up(key_domain, count_slot, cap) {
+    %size(OP_BYTES + PUBLIC_KEY_BYTES + AMOUNT_BYTES) ; []
+    %payment(OP_BYTES + PUBLIC_KEY_BYTES) ; []
+    %reserve_deposit($count_slot, $cap) ; []
+    %AdmitTopUp($key_domain) ; []
+    %Copy(OP_BYTES + PUBLIC_KEY_BYTES + AMOUNT_BYTES, ZERO, SCRATCH) ; [] {SCRATCH=tag || record}
+    push OP_BYTES + PUBLIC_KEY_BYTES + AMOUNT_BYTES ; [log_size]
+    push SCRATCH        ; [scratch, log_size]
+    log0                ; []
+    stop                ; []
+}
+
 ;;; Authenticate a zero-value system hook.
 ;;; In: [] {}  Out: [] {}
 #define %system {
@@ -273,9 +289,11 @@
     %select(VALIDATOR_CAPACITY_OP, @validator_capacity) ; [tag]
     %select(BUILDER_CAPACITY_OP, @builder_capacity) ; [tag]
     %select(VALIDATOR_OP, @validator_deposit) ; [tag]
-    push BUILDER_OP     ; [builder_op, tag]
-    eq                  ; [is_builder]
-    jumpi @builder_deposit ; []
+    %select(BUILDER_OP, @builder_deposit) ; [tag]
+    %select(VALIDATOR_TOP_UP_OP, @validator_top_up) ; [tag]
+    push BUILDER_TOP_UP_OP ; [builder_top_up_op, tag]
+    eq                  ; [is_builder_top_up]
+    jumpi @builder_top_up ; []
     jump @Reject        ; []
 
 ;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
@@ -283,9 +301,19 @@ validator_deposit:
     pop                 ; []
     %deposit(VALIDATOR_CONFIG, VALIDATOR_PROOF_DOMAIN, VALIDATOR_KEY_DOMAIN, VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
 
-;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
+;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
 builder_deposit:
+    pop                 ; []
     %deposit(BUILDER_CONFIG, BUILDER_PROOF_DOMAIN, BUILDER_KEY_DOMAIN, BUILDER_COUNT_SLOT, BUILDER_CAP) ; []
+
+;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
+validator_top_up:
+    pop                 ; []
+    %top_up(VALIDATOR_KEY_DOMAIN, VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
+
+;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
+builder_top_up:
+    %top_up(BUILDER_KEY_DOMAIN, BUILDER_COUNT_SLOT, BUILDER_CAP) ; []
 
 ;;; Reset both counters before user transactions without changing admission.
 ;;; In: [] {}  Out: [] {} on stop

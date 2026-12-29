@@ -4,4 +4,7 @@
 ;;; In: [] {}  Out: [] {}
 #define %Admit(key_domain) {}
 
+;;; In: [] {}  Out: [] {}
+#define %AdmitTopUp(key_domain) {}
+
 #include "../deposit.eas"

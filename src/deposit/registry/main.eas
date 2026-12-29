@@ -91,4 +91,14 @@
     %write_registry     ; [] {SCRATCH=setValue calldata}
 }
 
+;;; Require the key to have been admitted for this role.
+;;; In: [] {}  Out: [] {KEY=key, REGISTRY_WORD=word}
+#define %AdmitTopUp(key_domain) {
+    %registry_lookup($key_domain) ; [] {KEY=key, REGISTRY_WORD=word}
+    push REGISTRY_WORD  ; [cursor]
+    mload               ; [word]
+    iszero              ; [unknown_key]
+    jumpi @Reject       ; []
+}
+
 #include "../deposit.eas"
