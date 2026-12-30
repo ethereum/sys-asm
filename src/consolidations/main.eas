@@ -75,7 +75,7 @@
     calldatasize           ; [calldatasize, req_fee]
     jumpi @revert          ; [req_fee]
 
-    ;; This is the read path, where we return the current excess.
+    ;; This is the read path, where we return the current fee.
     ;; Reject any callvalue here to prevent lost funds.
     callvalue              ; [value, req_fee]
     jumpi @revert          ; [req_fee]
@@ -169,7 +169,7 @@ handle_input:
     ;; Increment queue tail over last and write to storage.
     push 1                 ; [1, tail_idx]
     add                    ; [tail_idx+1]
-    push QUEUE_TAIL        ; [tail_idx_slot]
+    push QUEUE_TAIL        ; [tail_idx_slot, tail_idx+1]
     sstore                 ; []
 
     stop
