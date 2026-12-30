@@ -31,8 +31,24 @@ so any refactorings, etc. must ensure it is unmodified.
 
 ## Draft Izar deposits
 
-See [the deposit variants](src/deposit/README.md) for the registry-backed
-and stateless contracts and their provisional dependencies.
+See [the registry-backed deposit contract](src/deposit/README.md) and
+its provisional dependencies.
+
+## Draft System Registry
+
+The [runtime](src/registry/main.eas) exposes `getValue(bytes32)`,
+`setValue(bytes32,bytes32)`, and `setAuthority(address,bool)`. Reads are
+public. Enabled writers can replace a value or clear it by writing zero.
+Value slots hash the key with domain word zero. Writer slots hash the
+zero-extended writer address with domain word one.
+
+The system caller administers grants and the
+[constructor](src/registry/ctor.eas) enables it as a writer at deployment.
+This draft has no assigned deployment address. Run
+`make build && forge test --match-contract RegistryTest` to test it.
+
+This copy pins [sys-asm PR #65](https://github.com/ethereum/sys-asm/pull/65) at
+`4f7bc49656fa55dab4c2ec8ef5dedada2159ebb6`.
 
 ## Testing
 

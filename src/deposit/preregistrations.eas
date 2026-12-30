@@ -1,0 +1,84 @@
+;;; Reserve a validator configuration for later funding.
+;;; Pending words are configuration digests above the occupied marker.
+#define PREREGISTER_OP = 0x0b
+#define FINALIZE_OP = 0x0c
+#define PREREGISTRATION_BYTES = OP_BYTES + VALIDATOR_CONFIG
+#define FINALIZATION_BYTES = PREREGISTRATION_BYTES + AMOUNT_BYTES
+
+;;; In: [tag] {}  Out: [tag] {} on fallthrough
+#define %SelectPreregistration {
+    %Select(PREREGISTER_OP, @Preregister) ; [tag]
+    %Select(FINALIZE_OP, @Finalize) ; [tag]
+}
+
+#define %PreregistrationHandlers {
+;;; Calldata: 0x0b || 108-byte validator configuration || proof.
+;;; Value: zero. The stored digest authorizes a matching finalization.
+;;; In: [tag] {}  Out: [] {SCRATCH=tag || configuration} on stop
+Preregister:
+    pop                 ; []
+    %Size(PREREGISTRATION_BYTES + PROOF_SIZE) ; []
+    callvalue           ; [value]
+    push INHIBITED_SLOT ; [slot, value]
+    sload               ; [inhibited, value]
+    or                  ; [invalid]
+    jumpi @Reject       ; []
+
+    %RegistryLookup(VALIDATOR_KEY_DOMAIN) ; []
+    push REGISTRY_WORD  ; [cursor]
+    mload               ; [word]
+    jumpi @Reject       ; []
+
+    %Digest(VALIDATOR_PROOF_DOMAIN, VALIDATOR_CONFIG) ; []
+    push DIGEST         ; [cursor]
+    mload               ; [digest]
+    push OCCUPIED       ; [occupied, digest]
+    swap1               ; [digest, occupied]
+    gt                  ; [is_reservation]
+    iszero              ; [reserved_word]
+    jumpi @Reject       ; []
+    %VerifyProof(PREREGISTRATION_BYTES) ; []
+    push DIGEST         ; [cursor]
+    mload               ; [digest]
+    %WriteRegistry     ; []
+
+    %Copy(PREREGISTRATION_BYTES, ZERO, SCRATCH) ; []
+    push PREREGISTRATION_BYTES ; [length]
+    push SCRATCH        ; [offset, length]
+    log0                ; []
+    stop                ; []
+
+;;; Calldata: 0x0c || 116-byte validator deposit SSZ.
+;;; Value: exactly the amount in the record, converted from Gwei to wei.
+;;; In: [tag] {}  Out: [] {SCRATCH=0x07 || record} on stop
+Finalize:
+    pop                 ; []
+    %Size(FINALIZATION_BYTES) ; []
+    %Payment(PREREGISTRATION_BYTES) ; []
+    %ReserveDeposit(VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
+    %RegistryLookup(VALIDATOR_KEY_DOMAIN) ; []
+    %Digest(VALIDATOR_PROOF_DOMAIN, VALIDATOR_CONFIG) ; []
+
+    ;; Compare the supplied configuration with the reserved word.
+    push REGISTRY_WORD  ; [cursor]
+    mload               ; [word]
+    push OCCUPIED       ; [occupied, word]
+    dup2                ; [word, occupied, word]
+    gt                  ; [is_reservation, word]
+    iszero              ; [not_reserved, word]
+    jumpi @Reject       ; [word]
+    push DIGEST         ; [cursor, word]
+    mload               ; [digest, word]
+    xor                 ; [mismatch]
+    jumpi @Reject       ; []
+    push OCCUPIED       ; [word]
+    %WriteRegistry     ; []
+
+    ;; Emit the ordinary validator deposit request and log bytes.
+    %Store(VALIDATOR_OP << OP_SHIFT, SCRATCH) ; []
+    %Copy(FINALIZATION_BYTES - OP_BYTES, OP_BYTES, OP_BYTES) ; []
+    push FINALIZATION_BYTES ; [length]
+    push SCRATCH        ; [offset, length]
+    log0                ; []
+    stop                ; []
+}

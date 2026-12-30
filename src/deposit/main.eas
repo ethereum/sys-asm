@@ -15,7 +15,8 @@
 ;;; Save the application key and read its word using the System Registry.
 ;;; In: [] {}  Out: [] {KEY=key, REGISTRY_WORD=word}
 ;;; Scratch is clobbered by the hash preimage and read calldata.
-#define %registry_lookup(domain) {
+;;; Params: domain = role-specific occupancy domain.
+#define %RegistryLookup(domain) {
     ;; Hash the role domain and parameter-first public key.
     %Store($domain, SCRATCH) ; [] {SCRATCH=domain}
     %Copy(PUBLIC_KEY_BYTES, OP_BYTES, WORD_BYTES) ; [] {WORD_BYTES=public_key}
@@ -51,7 +52,7 @@
 
 ;;; [value] -> []. Require an actual account and empty write output.
 ;;; In: [value] {KEY=key}  Out: [] {SCRATCH=setValue calldata}
-#define %write_registry {
+#define %WriteRegistry {
     ;; Encode setValue(key, value) at the start of scratch.
     push SECOND_ARG     ; [second_arg, value]
     mstore              ; [] {SECOND_ARG=value}
@@ -82,19 +83,21 @@
 
 ;;; Reject an occupied key and persist its first deposit.
 ;;; In: [] {}  Out: [] {KEY=key, REGISTRY_WORD=word, SCRATCH=setValue calldata}
+;;; Params: key_domain = role-specific occupancy domain.
 #define %Admit(key_domain) {
-    %registry_lookup($key_domain) ; [] {KEY=key, REGISTRY_WORD=word}
+    %RegistryLookup($key_domain) ; [] {KEY=key, REGISTRY_WORD=word}
     push REGISTRY_WORD  ; [cursor]
     mload               ; [word]
     jumpi @Reject       ; []
     push OCCUPIED       ; [value]
-    %write_registry     ; [] {SCRATCH=setValue calldata}
+    %WriteRegistry     ; [] {SCRATCH=setValue calldata}
 }
 
 ;;; Require the key to have been admitted for this role.
 ;;; In: [] {}  Out: [] {KEY=key, REGISTRY_WORD=word}
+;;; Params: key_domain = role-specific occupancy domain.
 #define %AdmitTopUp(key_domain) {
-    %registry_lookup($key_domain) ; [] {KEY=key, REGISTRY_WORD=word}
+    %RegistryLookup($key_domain) ; [] {KEY=key, REGISTRY_WORD=word}
     push REGISTRY_WORD  ; [cursor]
     mload               ; [word]
     push OCCUPIED       ; [occupied, word]
@@ -102,4 +105,7 @@
     jumpi @Reject       ; []
 }
 
-#include "../deposit.eas"
+#include "preregistrations.eas"
+#include "deposit.eas"
+
+%PreregistrationHandlers

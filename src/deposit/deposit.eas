@@ -1,4 +1,4 @@
-;;; Izar deposit variants. See README.md for the wire format.
+;;; Izar deposit logic. See README.md for the wire format.
 ;;; Stack entries are listed top first. Braces show memory writes.
 
 #define ZERO = 0
@@ -32,14 +32,14 @@
 #define BUILDER_CONFIG = PUBLIC_KEY_BYTES + EXECUTION_ADDRESS_BYTES
 #define VALIDATOR_CONFIG = BUILDER_CONFIG + VRF_ROOT_BYTES + MAX_EFFECTIVE_BALANCE_BYTES
 #define MIN_DEPOSIT_GWEI = 1000000000
-#define VALIDATOR_PROOF_DOMAIN = .keccak256("PQ validator deposit v2")
-#define BUILDER_PROOF_DOMAIN = .keccak256("PQ builder deposit v2")
+#define VALIDATOR_PROOF_DOMAIN = .keccak256("PQ validator deposit v1")
+#define BUILDER_PROOF_DOMAIN = .keccak256("PQ builder deposit v1")
 #define VERIFIER = 0x0435cdb9d078c10dd7bf49838f916c1a260c8483
 #define CONFIG_AT = 2 * WORD_BYTES
 #define DIGEST = 0xa60
 #define VERIFIED = 1
-#define VALIDATOR_KEY_DOMAIN = .keccak256("PQ validator key occupancy")
-#define BUILDER_KEY_DOMAIN = .keccak256("PQ builder key occupancy")
+#define VALIDATOR_KEY_DOMAIN = .keccak256("PQ validator key occupancy v1")
+#define BUILDER_KEY_DOMAIN = .keccak256("PQ builder key occupancy v1")
 
 #define ABI_SELECTOR_BYTES = 4
 #define ABI_SHIFT = (WORD_BYTES - ABI_SELECTOR_BYTES) * BYTE_BITS
@@ -75,7 +75,8 @@
 
 ;;; Require exact calldata length.
 ;;; In: [] {}  Out: [] {}
-#define %size(expected) {
+;;; Params: expected = exact calldata length in bytes.
+#define %Size(expected) {
     calldatasize        ; [actual]
     push $expected      ; [expected, actual]
     xor                 ; [mismatch]
@@ -84,6 +85,7 @@
 
 ;;; Store one word at a constant offset.
 ;;; In: [] {}  Out: [] {offset=value}
+;;; Params: value = EVM word; offset = destination byte in memory.
 #define %Store(value, offset) {
     push $value         ; [value]
     push $offset        ; [offset, value]
@@ -92,6 +94,7 @@
 
 ;;; Copy a fixed-width calldata slice.
 ;;; In: [] {}  Out: [] {dest=calldata[source:source+size]}
+;;; Params: size = byte count; source = calldata byte; dest = memory byte.
 #define %Copy(size, source, dest) {
     push $size          ; [size]
     push $source        ; [source, size]
@@ -101,7 +104,8 @@
 
 ;;; Jump to the handler on a match, keeping the tag on the stack.
 ;;; In: [tag] {}  Out: [tag] {}
-#define %select(operation, label) {
+;;; Params: operation = one-byte opcode; label = handler jump target.
+#define %Select(operation, label) {
     dup1                ; [tag, tag]
     push $operation     ; [operation, tag, tag]
     eq                  ; [match, tag]
@@ -109,6 +113,7 @@
     jumpi               ; [tag]
 }
 
+;;; Params: bits = group width; mask = bitmask for the low groups.
 #define %swap_groups(bits, mask) {
     ;; Move high groups down. Keep the mask for the low groups.
     push $mask          ; [mask, word]
@@ -128,7 +133,8 @@
 
 ;;; Require at least 1 ETH of declared principal and an exact wei payment.
 ;;; In: [] {}  Out: [] {}
-#define %payment(offset) {
+;;; Params: offset = calldata byte of the little-endian Gwei amount.
+#define %Payment(offset) {
     ;; Keep only the amount bytes. Reverse bytes, pairs, then halves.
     push $offset        ; [offset]
     calldataload        ; [calldata_word]
@@ -154,7 +160,8 @@
 ;;; Hash role domain || chain ID (32-byte big-endian) || configuration.
 ;;; The verifier receives the digest followed by eight zero bytes.
 ;;; In: [] {}  Out: [] {DIGEST=digest}
-#define %digest(domain, config_bytes) {
+;;; Params: domain = role proof domain; config_bytes = signed byte count.
+#define %Digest(domain, config_bytes) {
     %Store($domain, SCRATCH) ; [] {SCRATCH=domain}
     chainid             ; [chain_id]
     push WORD_BYTES     ; [chain_at, chain_id]
@@ -171,7 +178,8 @@
 ;;; Zero each tail's padding before copying its data.
 ;;; In: [] {DIGEST=digest}  Out: [] {SCRATCH=VERIFIED}
 ;;; The rest of scratch contains the ABI head and tails after the call.
-#define %verify_proof(proof_offset) {
+;;; Params: proof_offset = calldata byte where the proof starts.
+#define %VerifyProof(proof_offset) {
     ;; Write the selector and three offsets.
     %Store(VERIFY_SELECTOR, SCRATCH) ; [] {SCRATCH=selector_word}
     %Store(VERIFY_KEY_OFFSET, FIRST_ARG) ; [] {FIRST_ARG=key_offset}
@@ -216,7 +224,8 @@
 ;;; Reserve one place in this role's deposit allowance.
 ;;; A later revert rolls back the counter increment.
 ;;; In: [] {}  Out: [] {}
-#define %reserve_deposit(slot, cap) {
+;;; Params: slot = role counter storage slot; cap = calls per block.
+#define %ReserveDeposit(slot, cap) {
     push INHIBITED_SLOT ; [slot]
     sload               ; [inhibited]
     jumpi @Reject       ; []
@@ -237,12 +246,14 @@
 ;;; The operation byte doubles as the receipt tag. Amount is checked
 ;;; against call value and stays outside the signed registration fields.
 ;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
+;;; Params: config = signed byte count; proof_domain = role proof domain;
+;;; key_domain = role registry domain; count_slot = counter slot; cap = calls/block.
 #define %deposit(config, proof_domain, key_domain, count_slot, cap) {
-    %size(OP_BYTES + $config + AMOUNT_BYTES + PROOF_SIZE) ; []
-    %payment(OP_BYTES + $config) ; []
-    %reserve_deposit($count_slot, $cap) ; []
-    %digest($proof_domain, $config) ; [] {DIGEST=digest}
-    %verify_proof(OP_BYTES + $config + AMOUNT_BYTES) ; [] {SCRATCH=VERIFIED}
+    %Size(OP_BYTES + $config + AMOUNT_BYTES + PROOF_SIZE) ; []
+    %Payment(OP_BYTES + $config) ; []
+    %ReserveDeposit($count_slot, $cap) ; []
+    %Digest($proof_domain, $config) ; [] {DIGEST=digest}
+    %VerifyProof(OP_BYTES + $config + AMOUNT_BYTES) ; [] {SCRATCH=VERIFIED}
     %Admit($key_domain) ; []
     %Copy(OP_BYTES + $config + AMOUNT_BYTES, ZERO, SCRATCH) ; [] {SCRATCH=tag || record}
     push OP_BYTES + $config + AMOUNT_BYTES ; [log_size]
@@ -253,10 +264,12 @@
 
 ;;; Top-ups encode only the public key and amount and cannot create records.
 ;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
+;;; Params: key_domain = role registry domain; count_slot = counter slot;
+;;; cap = calls per block.
 #define %top_up(key_domain, count_slot, cap) {
-    %size(OP_BYTES + PUBLIC_KEY_BYTES + AMOUNT_BYTES) ; []
-    %payment(OP_BYTES + PUBLIC_KEY_BYTES) ; []
-    %reserve_deposit($count_slot, $cap) ; []
+    %Size(OP_BYTES + PUBLIC_KEY_BYTES + AMOUNT_BYTES) ; []
+    %Payment(OP_BYTES + PUBLIC_KEY_BYTES) ; []
+    %ReserveDeposit($count_slot, $cap) ; []
     %AdmitTopUp($key_domain) ; []
     %Copy(OP_BYTES + PUBLIC_KEY_BYTES + AMOUNT_BYTES, ZERO, SCRATCH) ; [] {SCRATCH=tag || record}
     push OP_BYTES + PUBLIC_KEY_BYTES + AMOUNT_BYTES ; [log_size]
@@ -277,7 +290,7 @@
 }
 
 ;;; Empty calldata resets capacity. Other calls dispatch by their tag.
-;;; In: [] {}  Out: [tag] at matched entry, [] at builder
+;;; In: [] {}  Out: [tag] at matched entry
     calldatasize        ; [size]
     iszero              ; [empty]
     jumpi @reset_counts ; []
@@ -285,37 +298,47 @@
     calldataload        ; [head]
     push OP_SHIFT       ; [op_shift, head]
     shr                 ; [tag]
-    %select(SET_INHIBITED_OP, @set_inhibited) ; [tag]
-    %select(VALIDATOR_CAPACITY_OP, @validator_capacity) ; [tag]
-    %select(BUILDER_CAPACITY_OP, @builder_capacity) ; [tag]
-    %select(VALIDATOR_OP, @validator_deposit) ; [tag]
-    %select(BUILDER_OP, @builder_deposit) ; [tag]
-    %select(VALIDATOR_TOP_UP_OP, @validator_top_up) ; [tag]
-    push BUILDER_TOP_UP_OP ; [builder_top_up_op, tag]
-    eq                  ; [is_builder_top_up]
-    jumpi @builder_top_up ; []
+    %Select(SET_INHIBITED_OP, @set_inhibited) ; [tag]
+    %Select(VALIDATOR_CAPACITY_OP, @validator_capacity) ; [tag]
+    %Select(BUILDER_CAPACITY_OP, @builder_capacity) ; [tag]
+    %Select(VALIDATOR_OP, @validator_deposit) ; [tag]
+    %Select(BUILDER_OP, @builder_deposit) ; [tag]
+    %Select(VALIDATOR_TOP_UP_OP, @validator_top_up) ; [tag]
+    %Select(BUILDER_TOP_UP_OP, @builder_top_up) ; [tag]
+    %SelectPreregistration ; [tag]
+    pop                 ; []
     jump @Reject        ; []
 
+;;; Calldata: 0x07 || validator deposit SSZ || proof.
+;;; Value: exactly the amount in the record, converted from Gwei to wei.
 ;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
 validator_deposit:
     pop                 ; []
     %deposit(VALIDATOR_CONFIG, VALIDATOR_PROOF_DOMAIN, VALIDATOR_KEY_DOMAIN, VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
 
+;;; Calldata: 0x08 || builder deposit SSZ || proof.
+;;; Value: exactly the amount in the record, converted from Gwei to wei.
 ;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
 builder_deposit:
     pop                 ; []
     %deposit(BUILDER_CONFIG, BUILDER_PROOF_DOMAIN, BUILDER_KEY_DOMAIN, BUILDER_COUNT_SLOT, BUILDER_CAP) ; []
 
+;;; Calldata: 0x09 || 40-byte key || uint64 amount (LE Gwei).
+;;; Value: exactly the amount in the record, converted from Gwei to wei.
 ;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
 validator_top_up:
     pop                 ; []
     %top_up(VALIDATOR_KEY_DOMAIN, VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
 
-;;; In: [] {}  Out: [] {SCRATCH=tag || record} on stop
+;;; Calldata: 0x0a || 40-byte key || uint64 amount (LE Gwei).
+;;; Value: exactly the amount in the record, converted from Gwei to wei.
+;;; In: [tag] {}  Out: [] {SCRATCH=tag || record} on stop
 builder_top_up:
+    pop                 ; []
     %top_up(BUILDER_KEY_DOMAIN, BUILDER_COUNT_SLOT, BUILDER_CAP) ; []
 
 ;;; Reset both counters before user transactions without changing admission.
+;;; Calldata: empty. Value: zero. Caller: SYSTEM.
 ;;; In: [] {}  Out: [] {} on stop
 reset_counts:
     %system             ; []
@@ -328,10 +351,11 @@ reset_counts:
     stop                ; []
 
 ;;; Set the admission inhibitor from a canonical zero or one.
+;;; Calldata: 0x80 || one-byte Boolean. Value: zero. Caller: SYSTEM.
 ;;; In: [tag] {}  Out: [] {} on stop
 set_inhibited:
     pop                 ; []
-    %size(2)            ; []
+    %Size(2)            ; []
     %system             ; []
 
     push OP_BYTES       ; [flag_offset]
@@ -348,8 +372,9 @@ set_inhibited:
 
 ;;; Return zero while inhibited, or the remaining capacity for this block.
 ;;; In: [] {}  Out: [] {SCRATCH=remaining} on return
+;;; Params: slot = role counter storage slot; cap = calls per block.
 #define %remaining(slot, cap) {
-    %size(OP_BYTES)     ; []
+    %Size(OP_BYTES)     ; []
     callvalue           ; [value]
     jumpi @Reject       ; []
     push INHIBITED_SLOT ; [slot]
@@ -364,11 +389,13 @@ set_inhibited:
     jump @return_word   ; [remaining]
 }
 
+;;; Calldata: 0x81. Value: zero.
 ;;; In: [tag] {}  Out: [] {SCRATCH=remaining} on return
 validator_capacity:
     pop                 ; []
     %remaining(VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
 
+;;; Calldata: 0x82. Value: zero.
 ;;; In: [tag] {}  Out: [] {SCRATCH=remaining} on return
 builder_capacity:
     pop                 ; []
