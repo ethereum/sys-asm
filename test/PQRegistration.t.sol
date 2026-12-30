@@ -15,12 +15,12 @@ uint256 constant inhibitor = type(uint256).max;
 // EIP-7997 CREATE2 deployment salts and addresses for the EIP-8483 contracts
 // (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-bytes32 constant validator_salt = bytes32(uint256(2027595));
-address constant validator_addr = 0x8b60B223EedAaffD3d87794C0233a8cB540a8483;
-bytes32 constant builder_salt = bytes32(uint256(8768294));
-address constant builder_addr = 0xfdA7E1f25B9142e1E4E3e2B01cF8Be40620b8483;
-bytes32 constant verifier_salt = bytes32(uint256(8465200));
-address constant verifier_addr = 0xF6CC809047689a1aDf3cee4F53D6F1aA980c8483;
+bytes32 constant validator_salt = 0xf0b21611357d652cddd0293899598a7696c7362dcd233ca4459ca38dad1109fd;
+address constant validator_addr = 0x00000432De29dc8028006a9d0c9Df306f00A8483;
+bytes32 constant builder_salt = 0xc6613d1db43398b5b4aeb93eb18a7ab8868050a6defe4a1534c56119d50bf6e2;
+address constant builder_addr = 0x00000b70A360b3f33124f106F9E850b6C00b8483;
+bytes32 constant verifier_salt = 0x80b0e210f005a2085baffaeb01bf4d006201513bdac27833497338d1699eb17c;
+address constant verifier_addr = 0x00000D74d5684Cddc9E5D57A6D2035Bb500c8483;
 
 uint256 constant pubkey_size = 48;
 uint256 constant xmss_pubkey_size = 40; // P (20) ++ root (20)
