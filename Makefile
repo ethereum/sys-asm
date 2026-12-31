@@ -16,6 +16,11 @@ build: $(GEAS)
 	$(GEAS) -a -no-nl -o bytecode/beacon_root/main.hex src/beacon_root/main.eas
 	$(GEAS) -a -no-nl -o bytecode/beacon_root/ctor.hex src/beacon_root/ctor.eas
 
+	# 8595
+	mkdir -p bytecode/shake_beacon_root
+	$(GEAS) -a -no-nl -o bytecode/shake_beacon_root/main.hex src/shake_beacon_root/main.eas
+	$(GEAS) -a -no-nl -o bytecode/shake_beacon_root/ctor.hex src/shake_beacon_root/ctor.eas
+
 	# 7002
 	mkdir -p bytecode/withdrawals
 	$(GEAS) -a -no-nl -o bytecode/withdrawals/main.hex src/withdrawals/main.eas

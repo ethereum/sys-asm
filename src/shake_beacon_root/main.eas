@@ -1,0 +1,175 @@
+;;; This is an implementation of EIP-8595's predeploy contract. It is the
+;;; EIP-4788 contract (src/beacon_root) for the 40-byte SHAKE256/320 roots of
+;;; EIP-8526. The instructions are those of the EIP-4788 contract in the same
+;;; order, with 17 additional ones. Eight of them store and return the last 8
+;;; bytes of the root, and nine check the length of the submitted root.
+;;;
+;;; It implements two ring buffers to create bounded beacon root lookup. A
+;;; 40-byte root doesn't fit into one storage slot, so it is split. The first
+;;; ring buffer is a timestamp % buflen -> entry mapping. An entry contains the
+;;; last 8 bytes of the root and the timestamp:
+;;;
+;;;  0             8                             24            32
+;;; |-------------|-----------------------------|-------------|
+;;;   root[32:40]              zero                timestamp
+;;;
+;;; The timestamp is used to ensure the timestamp argument actually matches the
+;;; stored root and isn't a different dividend. The second ring buffer stores
+;;; the first 32 bytes of the root. It's also keyed by timestamp % buflen and
+;;; then shifted right by buflen so the two don't overlap.
+;;;
+;;; The ring buffers can be visualized as follows:
+;;;
+;;;  buflen = 10
+;;; |--------------|--------------|
+;;; 0             10              20
+;;;     entries       root[0:32]
+;;;
+;;; To get the corresponding beacon root for a specific timestamp, simply add
+;;; buflen to the timestamp's index in the first ring buffer. The sum will be
+;;; the storage slot in the second ring buffer where root[0:32] is stored.
+
+#pragma target "cancun"
+
+;;; ----------------------------------------------------------------------------
+;;; MACROS ---------------------------------------------------------------------
+;;; ----------------------------------------------------------------------------
+
+;;; HISTORY_BUFFER_LENGTH as defined in the EIP.
+;;; Push this with PUSH3 to match EIP-8595's bytecode exactly.
+#define BUFLEN = 8191
+
+;;; ROOTLEN is the length of a SHAKE256/320 root in bytes.
+#define ROOTLEN = 40
+
+;;; TIMEMASK selects the timestamp in an entry, which is its last 8 bytes.
+#define TIMEMASK = 0xffffffffffffffff
+
+;;; SYSADDR is the address which calls the contract to submit a new root.
+#define SYSADDR = .address(0xfffffffffffffffffffffffffffffffffffffffe)
+
+;;; do_revert sets up and then executes a revert(0,0) operation.
+#define %do_revert {
+    push 0             ; [0]
+    push 0             ; [0, 0]
+    revert             ; []
+}
+
+;;; ----------------------------------------------------------------------------
+;;; PROGRAM START --------------------------------------------------------------
+;;; ----------------------------------------------------------------------------
+
+    ;; Protect the submit routine by verifying the caller is equal to
+    ;; sysaddr().
+    caller             ; [caller]
+    push SYSADDR       ; [sysaddr, caller]
+    eq                 ; [sysaddr == caller]
+    jumpi @submit      ; []
+
+    ;; Fallthrough if addresses don't match -- this means the caller intends
+    ;; to read a root.
+
+    ;; Check if calldata is equal to 32 bytes.
+    push 32            ; [32]
+    calldatasize       ; [calldatasize, 32]
+    eq                 ; [calldatasize == 32]
+
+    ;; Jump to continue if length-check passed, otherwise revert.
+    jumpi @loadtime    ; []
+    %do_revert         ; []
+
+loadtime:
+    ;; Load input timestamp.
+    push 0             ; [0]
+    calldataload       ; [input_timestamp]
+    dup1               ; [input_timestamp, input_timestamp]
+
+    ;; Verify input timestamp is non-zero.
+    iszero             ; [input_timestamp == 0, input_timestamp]
+    jumpi @throw       ; [input_timestamp]
+
+    ;; Compute the timestamp index and load the entry from storage.
+    push3 BUFLEN       ; [buflen, input_timestamp]
+    dup2               ; [input_timestamp, buflen, input_timestamp]
+    mod                ; [time_index, input_timestamp]
+    swap1              ; [input_timestamp, time_index]
+    dup2               ; [time_index, input_timestamp, time_index]
+    sload              ; [entry, input_timestamp, time_index]
+
+    ;; Write the entry to memory at offset 32, so that root[32:40] is already
+    ;; behind the place where root[0:32] goes. Only the first 8 bytes of the
+    ;; entry are returned.
+    dup1               ; [entry, entry, input_timestamp, time_index]
+    push 32            ; [32, entry, entry, input_timestamp, time_index]
+    mstore             ; [entry, input_timestamp, time_index]
+
+    ;; Extract the stored timestamp from the entry.
+    push TIMEMASK      ; [timemask, entry, input_timestamp, time_index]
+    and                ; [stored_timestamp, input_timestamp, time_index]
+
+    ;; Verify stored timestamp matches input timestamp. It's possible these
+    ;; don't match if the slot has been overwritten by the ring buffer or if
+    ;; the timestamp input wasn't a valid previous timestamp.
+    eq                 ; [stored_timestamp == input_timestamp, time_index]
+    jumpi @loadroot    ; [time_index]
+    %do_revert         ; []
+
+loadroot:
+    ;; Extend index to get root index.
+    push3 BUFLEN       ; [buflen, time_index]
+    add                ; [root_index]
+    sload              ; [root[0:32]]
+
+    ;; Write root[0:32] to memory in front of root[32:40].
+    push 0             ; [0, root[0:32]]
+    mstore             ; []
+
+    ;; Return the root.
+    push ROOTLEN       ; [size]
+    push 0             ; [offset, size]
+    return             ; []
+
+throw:
+    ;; Reverts current execution with no return data.
+    %do_revert
+
+submit:
+    ;; Check if calldata is equal to 40 bytes. A 32-byte root would otherwise be
+    ;; returned with 40 bytes and look like a SHAKE256/320 root.
+    push ROOTLEN       ; [rootlen]
+    calldatasize       ; [calldatasize, rootlen]
+    eq                 ; [calldatasize == rootlen]
+
+    ;; Jump to continue if length-check passed, otherwise revert.
+    jumpi @store       ; []
+    %do_revert         ; []
+
+store:
+    ;; Calculate the index the entry should be stored at, e.g.
+    ;; time_index = (time % buflen).
+    push3 BUFLEN       ; [buflen]
+    timestamp          ; [time, buflen]
+    mod                ; [time_index]
+
+    ;; Combine root[32:40] and the timestamp into an entry and write it to the
+    ;; storage slot at time_index. Calldata ends after 40 bytes, so the 24 bytes
+    ;; that are loaded after root[32:40] are zero.
+    timestamp          ; [time, time_index]
+    push 32            ; [32, time, time_index]
+    calldataload       ; [root[32:40] ++ zeros, time, time_index]
+    or                 ; [entry, time_index]
+    dup2               ; [time_index, entry, time_index]
+    sstore             ; [time_index]
+
+    ;; Get root[0:32] from calldata and write into root_index. Apart from the
+    ;; length check, no validation is done on the input root. Because the
+    ;; routine is protected by a caller check against sysaddr(), it's okay to
+    ;; assume the value is correctly given.
+    push 0             ; [0, time_index]
+    calldataload       ; [root[0:32], time_index]
+    swap1              ; [time_index, root[0:32]]
+    push3 BUFLEN       ; [buflen, time_index, root[0:32]]
+    add                ; [root_index, root[0:32]]
+    sstore             ; []
+
+    stop               ; []
