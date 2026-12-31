@@ -29,14 +29,14 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
 
           for file in leanxmss.hex leanxmss_initcode.hex; do
-            url="https://raw.githubusercontent.com/ethereum/lean-xmss/${commit}/evm/bytecode/${file}"
+            url="https://raw.githubusercontent.com/ethereum/lean-xmss-specs/${commit}/evm/bytecode/${file}"
             curl -fsSL "$url" -o "$tmp/$file"
             if ! cmp -s "bytecode/lean-xmss/$file" "$tmp/$file"; then
-              echo "::error::bytecode/lean-xmss/$file does not match ethereum/lean-xmss@${commit} ($url)"
+              echo "::error::bytecode/lean-xmss/$file does not match ethereum/lean-xmss-specs@${commit} ($url)"
               exit 1
             fi
           done
-          echo "ok: vendored bytecodes match ethereum/lean-xmss@${commit}"
+          echo "ok: vendored bytecodes match ethereum/lean-xmss-specs@${commit}"
 
       - name: Verify EIP-7997 verifier address
         run: |
