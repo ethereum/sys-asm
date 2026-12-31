@@ -1,7 +1,7 @@
 ;;; Proof of possession verification for the EIP-8483 registration contracts.
 ;;;
 ;;; Both pq_validator_registrations and pq_builder_registrations call the
-;;; standalone leanXMSS verifier (ethereum/lean-xmss) via STATICCALL to verify
+;;; standalone leanXMSS verifier (ethereum/lean-xmss-specs) via STATICCALL to verify
 ;;; a signature over the registration proof-of-possession message.
 ;;;
 ;;; Verifier ABI:
@@ -13,8 +13,8 @@
 ;;; starting at proof_offset.
 
 ;;; EIP-7997 CREATE2 deployment address for bytecode/lean-xmss/leanxmss_initcode.hex
-;;; with salt 8465200 (see scripts/pq_verifier_addr.sh).
-#define VERIFIER = address(0xf6cc809047689a1adf3cee4f53d6f1aa980c8483)
+;;; with salt 9459936 (see scripts/pq_verifier_addr.sh).
+#define VERIFIER = address(0x245803d2ba46016476c6e35be2146fa5520c8483)
 
 #define VALIDATOR_POP_DOMAIN = keccak256("leanXMSS validator registration proof of possession v1")
 #define BUILDER_POP_DOMAIN = keccak256("leanXMSS builder registration proof of possession v1")

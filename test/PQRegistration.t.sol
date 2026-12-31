@@ -15,12 +15,12 @@ uint256 constant inhibitor = type(uint256).max;
 // EIP-7997 CREATE2 deployment salts and addresses for the EIP-8483 contracts
 // (see scripts/pq_verifier_addr.sh).
 address constant eip7997_factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-bytes32 constant validator_salt = bytes32(uint256(2027595));
-address constant validator_addr = 0x8b60B223EedAaffD3d87794C0233a8cB540a8483;
-bytes32 constant builder_salt = bytes32(uint256(8768294));
-address constant builder_addr = 0xfdA7E1f25B9142e1E4E3e2B01cF8Be40620b8483;
-bytes32 constant verifier_salt = bytes32(uint256(8465200));
-address constant verifier_addr = 0xF6CC809047689a1aDf3cee4F53D6F1aA980c8483;
+bytes32 constant validator_salt = bytes32(uint256(2297052));
+address constant validator_addr = 0x44060C3500793F1cC6A8C2C2f76D51E4510a8483;
+bytes32 constant builder_salt = bytes32(uint256(3898128));
+address constant builder_addr = 0x7f707FC86d5C08adce1A52d3023e01B5f50B8483;
+bytes32 constant verifier_salt = bytes32(uint256(9459936));
+address constant verifier_addr = 0x245803D2bA46016476c6E35bE2146fA5520C8483;
 
 uint256 constant pubkey_size = 48;
 uint256 constant xmss_pubkey_size = 40; // P (20) ++ root (20)
@@ -40,7 +40,7 @@ bytes32 constant validator_pop_domain = keccak256("leanXMSS validator registrati
 bytes32 constant builder_pop_domain = keccak256("leanXMSS builder registration proof of possession v1");
 bytes4 constant verify_selector = bytes4(keccak256("verify(bytes,bytes,bytes)"));
 
-// Pinned keccak256 of ethereum/lean-xmss evm/bytecode/leanxmss.hex (780 bytes).
+// Pinned keccak256 of ethereum/lean-xmss-specs evm/bytecode/leanxmss.hex (780 bytes).
 bytes32 constant leanxmss_runtime_codehash = 0xd3ac6a26159bcd73f8cca31bc226f7d03d16c3ade23630c7f7f2073e1a85a560;
 
 // MockLeanXmssVerifier stands in at verifier_addr for the queue/value/interface
@@ -1430,7 +1430,7 @@ abstract contract PQRegistrationTest is Test {
   }
 
   // --------------------------------------------------------------------------
-  // real leanXMSS verifier smoke fixture (ethereum/lean-xmss) ----------------
+  // real leanXMSS verifier smoke fixture (ethereum/lean-xmss-specs) ----------
   // --------------------------------------------------------------------------
 
   // deployRealVerifier deploys bytecode/lean-xmss/leanxmss_initcode.hex via the
@@ -1460,8 +1460,8 @@ abstract contract PQRegistrationTest is Test {
     return hex"a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8";
   }
 
-  // Role-specific smoke keys/signatures generated with ethereum/lean-xmss's
-  // evm/xmss.py at leaf 0x04030201 for chainId 31337 using distinct seeds
+  // Role-specific smoke keys/signatures generated with evm/xmss.py from
+  // ethereum/lean-xmss-specs at leaf 0x04030201 for chainId 31337 using distinct seeds
   // (keccak256("eip-8483 validator smoke key v2") and
   // keccak256("eip-8483 builder smoke key v2")) so no key reuses a leaf.
   function validatorSmokeXmssPubkey() internal pure returns (bytes memory) {
@@ -1498,7 +1498,7 @@ abstract contract PQRegistrationTest is Test {
   }
 
   // smokeRequest returns a real leanXMSS proof-of-possession request signed
-  // with ethereum/lean-xmss's evm/xmss.py at leaf 0x04030201 (big-endian
+  // with evm/xmss.py from ethereum/lean-xmss-specs at leaf 0x04030201 (big-endian
   // 0x04030201 inside the 2264-byte signature) for chainId 31337 under this
   // contract's role-specific PoP domain.
   function smokeRequest() internal pure returns (bytes memory) {
