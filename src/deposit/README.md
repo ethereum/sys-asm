@@ -18,31 +18,30 @@ and amount are little-endian uint64 values in Gwei.
 
 Deposits and top-ups emit a zero-topic log containing the request byte
 and the exact SSZ record. EL groups separate lists for validator and
-builder requests in [consensus-specs PR 6117][izar]. Receipt extraction
+builder requests, expanding top-ups into the corresponding deposit record. Receipt extraction
 and deployment are outside this draft.
 
-## Optional validator preregistration
+## Validator preregistration
 
 The build includes `preregistrations.eas` and calls its
 selector hook from shared dispatch.
 The draft uses local call bytes `0x0b` and `0x0c`.
 
 - `0x0b` takes the 108-byte validator configuration followed by the same
-  2,264-byte proof used for a direct deposit. It requires zero value and
-  open admission. It stores the configuration digest in the validator's
-  registry slot and emits a zero-topic log with byte `0x0b` and the
-  configuration. This receipt is for the handoff. It is not an execution
-  request.
+  2,264-byte proof of possession. It requires zero value and open
+  admission. The first call stores a `PREREGISTERED` commitment and emits
+  a zero-topic log with byte `0x0b` and the configuration. A call with the same pending
+  commitment still verifies the proof and succeeds without a write or
+  log.
 - `0x0c` takes the ordinary 116-byte validator deposit record without a
   proof. Any caller can fund a matching reservation with the exact wei
   value. Finalization uses one validator capacity slot, replaces the
-  reservation with the occupied marker and emits the ordinary `0x07`
+  reservation type with `ADMITTED` and emits the ordinary `0x07`
   validator deposit log with the unchanged SSZ record.
 
 The preregistration log has no entry in the EL request table. Finalization
 uses the existing EL receipt route for validator deposits. A pending
-reservation accepts only matching finalization. An occupied key can use
-the validator top-up path.
+reservation accepts finalization or preregistration with the same configuration.
 
 ## Admission controls
 
@@ -51,10 +50,10 @@ The contract starts inhibited. Only a zero-value call from
 `0x8000` to activate or `0x8001` to inhibit. Toggling admission
 preserves the current block's counts.
 
-Each role admits up to 64 deposits and top-ups combined per block. Before user transactions,
-EL calls the deposit contract from `SYSTEM_ADDRESS` with empty calldata
-and zero value to reset both counts. The hook leaves the inhibitor
-intact. Failed deposits consume no capacity.
+Each role admits up to 64 funding calls per block. The first successful
+funding call in a block resets both counters and increments the funded
+role's counter. Successful funding calls forward their full payment to
+the zero address.
 
 The public read-only calls `0x81` and `0x82` return remaining validator and
 builder capacity as a 32-byte big-endian word. They return zero while
@@ -62,19 +61,21 @@ inhibited.
 
 The contract requires a writer grant and rejects direct deposits for
 occupied keys. Validator and builder occupancy domains are separate, so
-the same key may deposit once per role. Top-ups require a matching role's
-occupied marker and can only credit an existing CL record.
+the same key may deposit once per role. Registry values contain a type
+byte (`0x01` for admitted, `0x02` for preregistered) followed by the first
+31 bytes of `keccak256(key_domain || configuration)`. The configuration
+excludes the amount. Top-ups require an admitted key in the matching role.
 
 The contract calls the pinned Hegota verifier. The 40-byte proof message
 is the Keccak-256 hash of the role domain, 32-byte big-endian chain ID,
-and SSZ record without its amount, followed by eight zero bytes. The
-domains hash the UTF-8 labels `PQ validator deposit v1` and
-`PQ builder deposit v1`. The registry-backed runtime depends on the
+and SSZ payload, followed by eight zero bytes. The domains hash the
+UTF-8 labels `PQ validator deposit v1`, `PQ builder deposit v1` and
+`PQ validator preregistration v1`. Direct deposit proofs cover the full
+record including the amount. Preregistration proofs cover the validator
+configuration. The registry-backed runtime depends on the
 [System Registry draft](../../README.md#draft-system-registry). The registry address `0x8395` is
 provisional and the verifier address is the existing Hegota fixture
 address `0x0435cdb9d078c10dd7bf49838f916c1a260c8483`.
-
-[izar]: https://github.com/ethereum/consensus-specs/pull/6117
 
 ## Source
 
