@@ -1,0 +1,29 @@
+;;; Admit one deposit for each key in each role.
+;;; The deployment needs a writer grant from the System Registry.
+;;; An existing nonzero word blocks admission.
+#pragma target "prague"
+#include "registry.eas"
+
+;;; Reject empty calldata and dispatch other calls by their tag.
+;;; In: [] {}  Out: [tag] at matched entry
+    calldatasize        ; [size]
+    iszero              ; [empty]
+    jumpi @Reject       ; []
+    push ZERO           ; [calldata_start]
+    calldataload        ; [head]
+    push OP_SHIFT       ; [op_shift, head]
+    shr                 ; [tag]
+    %Select(SET_INHIBITED_OP, @SetInhibited) ; [tag]
+    %Select(VALIDATOR_CAPACITY_OP, @ValidatorCapacity) ; [tag]
+    %Select(BUILDER_CAPACITY_OP, @BuilderCapacity) ; [tag]
+    %Select(VALIDATOR_OP, @ValidatorDeposit) ; [tag]
+    %Select(BUILDER_OP, @BuilderDeposit) ; [tag]
+    %Select(VALIDATOR_TOP_UP_OP, @ValidatorTopUp) ; [tag]
+    %Select(BUILDER_TOP_UP_OP, @BuilderTopUp) ; [tag]
+    %Select(PREREGISTER_OP, @Preregister) ; [tag]
+    %Select(FINALIZE_OP, @Finalize) ; [tag]
+    pop                 ; []
+    jump @Reject        ; []
+
+#include "deposit.eas"
+#include "preregistrations.eas"

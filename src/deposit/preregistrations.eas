@@ -1,0 +1,83 @@
+;;; Reserve a validator configuration for later funding.
+;;; Pending values are tagged configuration digest prefixes.
+#define PREREGISTER_OP = 0x0b
+#define FINALIZE_OP = 0x0c
+#define PREREGISTRATION_BYTES = OP_BYTES + VALIDATOR_CONFIG
+#define FINALIZATION_BYTES = PREREGISTRATION_BYTES + AMOUNT_BYTES
+
+;;; Calldata: 0x0b || 108-byte validator configuration || proof.
+;;; Value: zero. The stored commitment authorizes a matching finalization.
+;;; In: [tag] {}  Out: [] {SCRATCH=tag || configuration} on first registration
+Preregister:
+    pop                 ; []
+    %Size(PREREGISTRATION_BYTES + PROOF_SIZE) ; []
+    callvalue           ; [value]
+    push INHIBITED_SLOT ; [slot, value]
+    sload               ; [inhibited, value]
+    or                  ; [invalid]
+    jumpi @Reject       ; []
+
+    ;; Only unused keys and matching pending commitments can proceed.
+    %RegistryLookup(VALIDATOR_KEY_DOMAIN) ; []
+    %EncodeRegistryValue(VALIDATOR_KEY_DOMAIN, PREREGISTERED, VALIDATOR_CONFIG) ; [commitment]
+    push REGISTRY_WORD  ; [cursor, commitment]
+    mload               ; [current, commitment]
+    dup2                ; [commitment, current, commitment]
+    dup2                ; [current, commitment, current, commitment]
+    eq                  ; [matches, current, commitment]
+    dup2                ; [current, matches, current, commitment]
+    iszero              ; [unused, matches, current, commitment]
+    or                  ; [eligible, current, commitment]
+    iszero              ; [ineligible, current, commitment]
+    jumpi @Reject       ; [current, commitment]
+
+    %Digest(VALIDATOR_PREREGISTRATION_PROOF_DOMAIN, VALIDATOR_CONFIG) ; [current, commitment]
+    %VerifyProof(PREREGISTRATION_BYTES) ; [current, commitment] {SCRATCH=VERIFIED}
+
+    ;; Preregistration is idempotent while the same commitment is pending.
+    jumpi @matching_preregistration ; [commitment]
+    %WriteRegistry      ; []
+
+    %Copy(PREREGISTRATION_BYTES, ZERO, SCRATCH) ; []
+    push PREREGISTRATION_BYTES ; [length]
+    push SCRATCH        ; [offset, length]
+    log0                ; []
+    stop                ; []
+
+;;; Stop without writing the registry or emitting a receipt.
+;;; In: [commitment] {}
+matching_preregistration:
+    stop                ; [commitment]
+
+;;; Calldata: 0x0c || 116-byte validator deposit SSZ.
+;;; Value: exactly the amount in the record, converted from Gwei to wei.
+;;; In: [tag] {}  Out: [] {SCRATCH=0x07 || record} on stop
+Finalize:
+    pop                 ; []
+    %Size(FINALIZATION_BYTES) ; []
+    %Payment(PREREGISTRATION_BYTES) ; []
+    %ReserveDeposit(VALIDATOR_SHIFT, VALIDATOR_CAP) ; []
+    %RegistryLookup(VALIDATOR_KEY_DOMAIN) ; []
+
+    ;; Require the pending commitment and replace only its type byte.
+    %EncodeRegistryValue(VALIDATOR_KEY_DOMAIN, PREREGISTERED, VALIDATOR_CONFIG) ; [expected]
+    push REGISTRY_WORD  ; [cursor, expected]
+    mload               ; [current, expected]
+    dup1                ; [current, current, expected]
+    swap2               ; [expected, current, current]
+    xor                 ; [mismatch, current]
+    jumpi @Reject       ; [current]
+    push DIGEST_PREFIX_MASK ; [mask, current]
+    and                 ; [prefix]
+    push ADMITTED << OP_SHIFT ; [tag, prefix]
+    or                  ; [admitted]
+    %WriteRegistry      ; []
+    %BurnCallValue      ; []
+
+    ;; Emit the ordinary validator deposit request and log bytes.
+    %Store(VALIDATOR_OP << OP_SHIFT, SCRATCH) ; []
+    %Copy(FINALIZATION_BYTES - OP_BYTES, OP_BYTES, OP_BYTES) ; []
+    push FINALIZATION_BYTES ; [length]
+    push SCRATCH        ; [offset, length]
+    log0                ; []
+    stop                ; []

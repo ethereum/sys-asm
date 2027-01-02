@@ -1,0 +1,43 @@
+;;; Deploy the registry with SYSTEM as the initial writer.
+;;; Stack annotations show the state after each instruction, top first.
+;;; Braces mark memory writes.
+#pragma target "prague"
+
+#define SYSTEM = 0xfffffffffffffffffffffffffffffffffffffffe
+#define AUTHORITY_DOMAIN = 1
+
+;;; Reject deployment value before copying the embedded runtime.
+;;; [] {}
+    callvalue           ; [value]
+    jumpi @reject       ; []
+
+    ;; Seed the SYSTEM grant at keccak256(address word || authority domain).
+    push SYSTEM         ; [system]
+    push 0              ; [0, system]
+    mstore              ; [] {0x00=system}
+    push AUTHORITY_DOMAIN ; [domain]
+    push 32             ; [32, domain]
+    mstore              ; [] {0x20=domain}
+    push 1              ; [flag]
+    push 64             ; [64, flag]
+    push 0              ; [0, 64, flag]
+    keccak256           ; [slot, flag]
+    sstore              ; []
+
+    ;; Return the runtime verbatim.
+    push len(runtime)   ; [size]
+    dup1                ; [size, size]
+    push @runtime       ; [code, size, size]
+    push 0              ; [0, code, size, size]
+    codecopy            ; [size] {0x00=runtime}
+    push 0              ; [0, size]
+    return              ; []
+
+;;; Reject deployment with empty revert data.
+;;; [] {}
+reject:
+    push 0              ; [size]
+    push 0              ; [offset, size]
+    revert              ; []
+
+#bytes runtime: .assemble("main.eas")

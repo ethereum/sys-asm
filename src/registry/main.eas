@@ -1,0 +1,166 @@
+;;; System registry with permissionless reads and explicit writers.
+;;; Example: mstore ; [] {0x00=key}
+;;; The stack is empty after the instruction. Memory at 0x00 holds key.
+;;; Stack entries are listed top first. Braces show memory writes.
+#pragma target "prague"
+
+#define SYSTEM = 0xfffffffffffffffffffffffffffffffffffffffe ; Registry admin.
+#define VALUE_DOMAIN = 0 ; Domain for application keys.
+#define AUTHORITY_DOMAIN = 1 ; Domain for writer addresses.
+#define ENABLED = 1     ; Canonical stored grant.
+
+#define WORD_BYTES = 32 ; Width of a registry word.
+#define BITS_PER_BYTE = 8 ; Number of bits per byte.
+#define SELECTOR_BYTES = 4 ; Width of the ABI selector.
+#define SELECTOR_SHIFT = (WORD_BYTES - SELECTOR_BYTES) * BITS_PER_BYTE
+;;; Drop the low bits below the selector in the first calldata word.
+#define ADDRESS_BITS = 160 ; Width of a canonical address.
+#define BOOL_BITS = 1   ; Width of a canonical Boolean.
+
+#define SELECTOR_OFFSET = 0 ; First calldata byte.
+#define FIRST_ARG = SELECTOR_BYTES ; Offset of key or address.
+#define SECOND_ARG = FIRST_ARG + WORD_BYTES ; Offset of value or bool.
+#define GET_VALUE_SIZE = SECOND_ARG ; Selector and key only.
+#define SET_VALUE_SIZE = SECOND_ARG + WORD_BYTES ; Selector, key, value.
+#define SET_AUTHORITY_SIZE = SECOND_ARG + WORD_BYTES ; Selector, address, bool.
+
+#define SCRATCH = 0     ; Start of slot preimage and return word.
+#define DOMAIN_OFFSET = SCRATCH + WORD_BYTES ; Domain follows the key word.
+#define PREIMAGE_BYTES = 2 * WORD_BYTES ; Key word followed by domain word.
+#define EMPTY_SIZE = 0  ; Length of empty revert data.
+
+;;; Require the exact ABI size, preserving any items below the check.
+;;; In: [...] Mem unchanged. Out: [...] Mem unchanged on success.
+;;; Params: expected = exact calldata length in bytes.
+#define %size(expected) {
+    calldatasize        ; [actual, ...]
+    push $expected      ; [expected, actual, ...]
+    xor                 ; [mismatch, ...]
+    jumpi @reject       ; [...]
+}
+
+;;; Derive the slot by hashing key word || domain word.
+;;; In: [key, ...] Mem unrestricted.
+;;; Out: [slot, ...] Mem {0x00=key, 0x20=domain}.
+;;; Params: domain = storage domain word for values or writer grants.
+#define %slot(domain) {
+    ;; Write the key and its domain in ABI word order.
+    push SCRATCH        ; [scratch, key, ...]
+    mstore              ; [...] {0x00=key}
+    push $domain        ; [domain, ...]
+    push DOMAIN_OFFSET  ; [domain_offset, domain, ...]
+    mstore              ; [...] {0x20=domain}
+
+    ;; Hash the complete preimage.
+    push PREIMAGE_BYTES ; [preimage_bytes, ...]
+    push SCRATCH        ; [scratch, preimage_bytes, ...]
+    keccak256           ; [slot, ...]
+}
+
+;;; Reject value and dispatch the static ABI by its four-byte selector.
+;;; In: [] Mem empty. Out: [selector] at get/set or [] at authority.
+;;; Mem unchanged during dispatch.
+    ;; Every operation is nonpayable.
+    callvalue           ; [value]
+    jumpi @reject       ; []
+
+    ;; Extract the selector from the high four bytes of the first word.
+    push SELECTOR_OFFSET ; [selector_offset]
+    calldataload        ; [head]
+    push SELECTOR_SHIFT ; [selector_shift, head]
+    shr                 ; [selector]
+
+    ;; Get and set drop their saved selector on entry.
+    dup1                ; [selector, selector]
+    push .selector("getValue(bytes32)") ; [get, selector, selector]
+    eq                  ; [is_get, selector]
+    jumpi @get          ; [selector]
+    dup1                ; [selector, selector]
+    push .selector("setValue(bytes32,bytes32)") ; [set, selector, selector]
+    eq                  ; [is_set, selector]
+    jumpi @set          ; [selector]
+    push .selector("setAuthority(address,bool)") ; [auth, selector]
+    eq                  ; [is_auth]
+    jumpi @authority    ; []
+    jump @reject        ; []
+
+;;; getValue(key: bytes32) -> word
+;;; Return the word stored at key, or a zero word for an empty entry.
+;;; In: [selector] Mem empty. Out: [] Mem {0x00=value, 0x20=VALUE_DOMAIN}.
+get:
+    ;; Validate the call and load the value from the application map.
+    pop                 ; []
+    %size(GET_VALUE_SIZE) ; []
+    push FIRST_ARG      ; [first_arg]
+    calldataload        ; [key]
+    %slot(VALUE_DOMAIN) ; [slot] {0x00=key, 0x20=VALUE_DOMAIN}
+    sload               ; [value]
+
+    ;; Return the word from scratch memory.
+    push SCRATCH        ; [scratch, value]
+    mstore              ; [] {0x00=value}
+    push WORD_BYTES     ; [word_bytes]
+    push SCRATCH        ; [scratch, word_bytes]
+    return              ; []
+
+;;; setValue(key: bytes32, value: bytes32) -> empty
+;;; Set the value for key. The immediate caller must be an enabled writer.
+;;; In: [selector] Mem empty. Out: [] Mem {0x00=key, 0x20=VALUE_DOMAIN}.
+set:
+    ;; Validate the call and require an explicit grant to the caller.
+    pop                 ; []
+    %size(SET_VALUE_SIZE) ; []
+    caller              ; [caller]
+    %slot(AUTHORITY_DOMAIN) ; [slot] {0x00=caller, 0x20=AUTHORITY_DOMAIN}
+    sload               ; [flag]
+    push ENABLED        ; [enabled, flag]
+    xor                 ; [mismatch]
+    jumpi @reject       ; []
+
+    ;; Write the supplied word. Zero clears the logical entry.
+    push SECOND_ARG     ; [second_arg]
+    calldataload        ; [value]
+    push FIRST_ARG      ; [first_arg, value]
+    calldataload        ; [key, value]
+    %slot(VALUE_DOMAIN) ; [slot, value] {0x00=key, 0x20=VALUE_DOMAIN}
+    sstore              ; []
+    stop                ; []
+
+;;; setAuthority(addr: address, enabled: bool) -> empty
+;;; Set the writer bit for addr. Only SYSTEM can administer grants.
+;;; In: [] Mem empty. Out: [] Mem {0x00=addr, 0x20=AUTHORITY_DOMAIN}.
+authority:
+    ;; Check exact length and the system caller's administrative authority.
+    %size(SET_AUTHORITY_SIZE) ; []
+    caller              ; [caller]
+    push SYSTEM         ; [SYSTEM, caller]
+    xor                 ; [mismatch]
+    jumpi @reject       ; []
+
+    ;; An address requires zero high 96 bits. A bool allows only bit zero.
+    push FIRST_ARG      ; [first_arg]
+    calldataload        ; [address_word]
+    push ADDRESS_BITS   ; [address_bits, address_word]
+    shr                 ; [high_bits]
+    jumpi @reject       ; []
+    push SECOND_ARG     ; [second_arg]
+    calldataload        ; [flag]
+    push BOOL_BITS      ; [bool_bits, flag]
+    shr                 ; [high_bits]
+    jumpi @reject       ; []
+
+    ;; Store the canonical flag under the address in the authority map.
+    push SECOND_ARG     ; [second_arg]
+    calldataload        ; [flag]
+    push FIRST_ARG      ; [first_arg, flag]
+    calldataload        ; [addr, flag]
+    %slot(AUTHORITY_DOMAIN) ; [slot, flag] {0x00=addr, 0x20=AUTHORITY_DOMAIN}
+    sstore              ; []
+    stop                ; []
+
+;;; Revert with empty data on malformed or unauthorized calls.
+;;; In: [...] Mem unrestricted. Out: [...] Mem unchanged.
+reject:
+    push EMPTY_SIZE     ; [size, ...]
+    push SCRATCH        ; [offset, size, ...]
+    revert              ; [...]
