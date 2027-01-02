@@ -96,14 +96,20 @@
     jumpi @Reject       ; []
 }
 
-;;; Reject an occupied key and persist its first deposit.
-;;; In: [] {}  Out: [] {KEY=key, REGISTRY_WORD=word, SCRATCH=setValue calldata}
-;;; Params: key_domain = role-specific occupancy domain; config = configuration length.
-#define %AdmitDeposit(key_domain, config) {
+;;; Require an unused key before verifying a direct deposit proof.
+;;; In: [] {}  Out: [] {KEY=key, REGISTRY_WORD=0}
+;;; Params: key_domain = role-specific occupancy domain.
+#define %CheckDepositKey(key_domain) {
     %RegistryLookup($key_domain) ; [] {KEY=key, REGISTRY_WORD=word}
     push REGISTRY_WORD  ; [cursor]
     mload               ; [word]
     jumpi @Reject       ; []
+}
+
+;;; Write the admitted commitment for a checked key.
+;;; In: [] {KEY=key}  Out: [] {SCRATCH=setValue calldata}
+;;; Params: key_domain = role-specific occupancy domain; config = configuration length.
+#define %AdmitDeposit(key_domain, config) {
     %EncodeRegistryValue($key_domain, ADMITTED, $config) ; [value]
     %WriteRegistry      ; [] {SCRATCH=setValue calldata}
 }

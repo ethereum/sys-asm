@@ -17,19 +17,25 @@ Preregister:
     or                  ; [invalid]
     jumpi @Reject       ; []
 
-    %Digest(VALIDATOR_PREREGISTRATION_PROOF_DOMAIN, VALIDATOR_CONFIG) ; []
-    %VerifyProof(PREREGISTRATION_BYTES) ; [] {SCRATCH=VERIFIED}
-
-    ;; Preregistration is idempotent while the same commitment is pending.
+    ;; Only unused keys and matching pending commitments can proceed.
     %RegistryLookup(VALIDATOR_KEY_DOMAIN) ; []
     %EncodeRegistryValue(VALIDATOR_KEY_DOMAIN, PREREGISTERED, VALIDATOR_CONFIG) ; [commitment]
     push REGISTRY_WORD  ; [cursor, commitment]
     mload               ; [current, commitment]
     dup2                ; [commitment, current, commitment]
     dup2                ; [current, commitment, current, commitment]
-    eq                  ; [same, current, commitment]
-    jumpi @matching_preregistration ; [current, commitment]
-    jumpi @Reject       ; [commitment]
+    eq                  ; [matches, current, commitment]
+    dup2                ; [current, matches, current, commitment]
+    iszero              ; [unused, matches, current, commitment]
+    or                  ; [eligible, current, commitment]
+    iszero              ; [ineligible, current, commitment]
+    jumpi @Reject       ; [current, commitment]
+
+    %Digest(VALIDATOR_PREREGISTRATION_PROOF_DOMAIN, VALIDATOR_CONFIG) ; [current, commitment]
+    %VerifyProof(PREREGISTRATION_BYTES) ; [current, commitment] {SCRATCH=VERIFIED}
+
+    ;; Preregistration is idempotent while the same commitment is pending.
+    jumpi @matching_preregistration ; [commitment]
     %WriteRegistry      ; []
 
     %Copy(PREREGISTRATION_BYTES, ZERO, SCRATCH) ; []
@@ -39,9 +45,9 @@ Preregister:
     stop                ; []
 
 ;;; Stop without writing the registry or emitting a receipt.
-;;; In: [current, commitment] {}
+;;; In: [commitment] {}
 matching_preregistration:
-    stop                ; [current, commitment]
+    stop                ; [commitment]
 
 ;;; Calldata: 0x0c || 116-byte validator deposit SSZ.
 ;;; Value: exactly the amount in the record, converted from Gwei to wei.
@@ -50,7 +56,7 @@ Finalize:
     pop                 ; []
     %Size(FINALIZATION_BYTES) ; []
     %Payment(PREREGISTRATION_BYTES) ; []
-    %ReserveDeposit(VALIDATOR_COUNT_SLOT, VALIDATOR_CAP) ; []
+    %ReserveDeposit(VALIDATOR_SHIFT, VALIDATOR_CAP) ; []
     %RegistryLookup(VALIDATOR_KEY_DOMAIN) ; []
 
     ;; Require the pending commitment and replace only its type byte.
